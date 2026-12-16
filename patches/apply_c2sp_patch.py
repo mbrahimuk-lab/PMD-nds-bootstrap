@@ -146,3 +146,25 @@ for ce_path, igm_path in ce_files:
             igm_code = re.sub(pattern, r'\1\n\tpmd_flush_log_to_sd();', igm_code, count=1, flags=re.M)
         with open(igm_path, "w", encoding="utf-8") as f:
             f.write(igm_code)
+import os, re, glob
+
+arm9_candidates = glob.glob("retail/arm9/source/*.cpp") + glob.glob("retail/arm9/source/*.c")
+for path in arm9_candidates:
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    src = f.read()
+if "fatInitDefault()" in src:
+    hook_arm9 = r'''
+{
+    FILE* f_test = fopen("fat:/_nds/nds-bootstrap/pmd_debug.log", "r+b");
+    if (f_test) {
+        const char* msg = "[ARM9_FAT_OK]\n";
+        fwrite(msg, 1, 14, f_test);
+        fclose(f_test);
+    }
+}
+'''
+    src = src.replace("fatInitDefault();", "fatInitDefault();\n" + hook_arm9, 1)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print("Patched ARM9 direct log writer in:", path)
+    break
