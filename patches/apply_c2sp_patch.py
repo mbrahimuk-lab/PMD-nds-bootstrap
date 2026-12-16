@@ -26,7 +26,8 @@ TELEMETRY = """
 /* PMD_TELEMETRY_FRAME_COUNTER_V1 */
 
 /* Storage owned by this compiled component. */
-static volatile unsigned int pmd_frame_count = 0;
+static volatile unsigned int pmd_frame_count
+    __attribute__((section(".data.pmd_frame_count"))) = 0;
 
 static void pmd_telemetry_tick(void)
 {

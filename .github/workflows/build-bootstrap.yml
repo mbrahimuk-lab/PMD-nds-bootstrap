@@ -51,7 +51,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
+          git init upstream
+          git -C upstream fetch --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git 754e9dce68f851ccc1e0b37ecabfd6b4576fd7eb
+          git -C upstream checkout --detach FETCH_HEAD
 
           cp patches/apply_c2sp_patch.py upstream/
 

@@ -34,6 +34,6 @@ for variant in arm7 arm7_alt; do
     fi
   done
   sed -n '/<myIrqHandlerVBlank>:/,+24p' "$prefix.disassembly"
-  find "$root/$variant" -type f \( -name '*.elf' -o -name '*.map' -o -name '*.ld' \) -print
+  python3 tools/check-linked.py "$variant" || failed=1
 done
 exit "$failed"
