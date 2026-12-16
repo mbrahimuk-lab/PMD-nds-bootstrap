@@ -55,8 +55,13 @@ int main(void) {
         if ((pressed & KEY_R) && floor < 99) ++floor;
         if ((pressed & KEY_L) && floor > 1) --floor;
         u32 addr = dest.sin_addr.s_addr, host = addr & ~mask.s_addr;
-        bool valid = mask.s_addr && host && host != ~mask.s_addr &&
-            addr != local.s_addr && !((addr ^ local.s_addr) & mask.s_addr);
+        bool sameSubnet = mask.s_addr && !((addr ^ local.s_addr) & mask.s_addr);
+        bool privateIP = octets[0] == 10 ||
+            (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+            (octets[0] == 192 && octets[1] == 168);
+        bool valid = privateIP && addr != local.s_addr &&
+            (sameSubnet ? (host && host != ~mask.s_addr) :
+             (gateway.s_addr && octets[3] != 0 && octets[3] != 255));
         u32 now = frames;
         if ((pressed & KEY_A) && valid && !active) {
             active = true;
@@ -73,7 +78,8 @@ int main(void) {
         iprintf("\x1b[11;0H%03u.%03u.%03u.%03u\n", octets[0], octets[1], octets[2], octets[3]);
         for (int i = 0; i < 4; ++i) iprintf(i == selected ? "^^^ " : "    ");
         iprintf("\n%-25s\nTEST D001 F%02u  V%lu\nSent %u  Errors %u  \n",
-            active ? "Sending UDP 49520" : valid ? "Stopped" : "Choose local phone IP",
+            active ? "Sending UDP 49520" : !valid ? "Choose private phone IP" :
+            sameSubnet ? "Stopped" : "Routed IP - check router",
             floor, (unsigned long)now, sent, errors);
     }
     closesocket(fd);
