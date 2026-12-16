@@ -1,0 +1,38 @@
+﻿name: Build Custom PMD nds-bootstrap
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-nds-bootstrap:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream nds-bootstrap
+        run: |
+          git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
+
+      - name: Apply C2SP PMD Telemetry & SD Logger Patch
+        run: |
+          cp patches/apply_c2sp_patch.py upstream/
+          cd upstream
+          python3 apply_c2sp_patch.py
+
+      - name: Compile nds-bootstrap
+        run: |
+          cd upstream
+          make -j$(nproc)
+
+      - name: Upload Custom nds-bootstrap Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PMD-nds-bootstrap-C2SP
+          path: |
+            upstream/nds-bootstrap-release.nds
+            upstream/nds-bootstrap-nightly.nds
