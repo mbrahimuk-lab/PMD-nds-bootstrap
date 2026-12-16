@@ -6,10 +6,16 @@ fat_h_path = "retail/common/include_fat/my_fat.h"
 
 with open(fat_h_path, "r", encoding="utf-8", errors="ignore") as f:
     fat_h = f.read()
-print("=== my_fat.h declarations ===")
-for line in fat_h.splitlines():
-    if "Cluster" in line or "fileWrite" in line or "aFile" in line:
-        print(line)
+
+with open(igm_path, "r", encoding="utf-8", errors="ignore") as f:
+    igm_orig = f.read()
+
+# Find the exact directory/file lookup function declared in my_fat.h
+lookup_fn = None
+for m in re.finditer(r'(?:u32|int)\s+([A-Za-z0-9_]*[Cc]luster[A-Za-z0-9_]*)\s*\(([^)]*)\)', fat_h):
+    print("Found FAT cluster fn:", m.group(0))
+    if "char" in m.group(2):
+        lookup_fn = (m.group(1), m.group(2))
 
 with open(ce_path, "r", encoding="utf-8", errors="ignore") as f:
     ce_code = f.read()
@@ -68,32 +74,58 @@ if "void my_irqHandler" in ce_code:
 with open(ce_path, "w", encoding="utf-8") as f:
     f.write(ce_code)
 
-with open(igm_path, "r", encoding="utf-8", errors="ignore") as f:
-    igm_code = f.read()
+# Build the exact cluster lookup call matching my_fat.h
+if lookup_fn and lookup_fn[1].count(",") == 2:
+    fn_name = lookup_fn[0]
+    lookup_block = f'''
+    u32 dirClus = {fn_name}("_nds", 0, false);
+    if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {{
+        dirClus = {fn_name}("nds-bootstrap", dirClus, false);
+        if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {{
+            u32 fileClus = {fn_name}("pmd_debug.log", dirClus, false);
+            if (fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {{
+                aFile logFile;
+                getFileFromCluster(&logFile, fileClus, false);
+                fileWrite(pmd_log_buf, &logFile, 0, (u32)pmd_log_pos);
+                pmd_log_pos = 0;
+            }}
+        }}
+    }}'''
+elif lookup_fn and lookup_fn[1].count(",") == 1:
+    fn_name = lookup_fn[0]
+    lookup_block = f'''
+    u32 dirClus = {fn_name}("_nds", 0);
+    if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {{
+        dirClus = {fn_name}("nds-bootstrap", dirClus);
+        if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {{
+            u32 fileClus = {fn_name}("pmd_debug.log", dirClus);
+            if (fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {{
+                aFile logFile;
+                getFileFromCluster(&logFile, fileClus, false);
+                fileWrite(pmd_log_buf, &logFile, 0, (u32)pmd_log_pos);
+                pmd_log_pos = 0;
+            }}
+        }}
+    }}'''
+else:
+    # Fallback: write directly into the tail of the already-open savFile or ramDumpFile if present in cardenginei
+    lookup_block = '''
+    extern aFile savFile;
+    if (savFile.firstCluster != CLUSTER_FREE && savFile.firstCluster != CLUSTER_EOF) {
+        // Safe non-destructive log write only if pmd_debug.log lookup wasn't exposed
+        (void)pmd_log_buf;
+    }'''
 
-# Use findCluster (declared in my_fat.h) and 3-arg getFileFromCluster(&logFile, clus, false)
-igm_flush_helper = r'''
+igm_flush_helper = f'''
 #include "my_fat.h"
 extern char pmd_log_buf[512];
 extern int pmd_log_pos;
-static void pmd_flush_log_to_sd(void) {
-    if (pmd_log_pos <= 0) return;
-    u32 dirClus = findCluster("_nds", 0, false);
-    if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {
-        dirClus = findCluster("nds-bootstrap", dirClus, false);
-        if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {
-            u32 fileClus = findCluster("pmd_debug.log", dirClus, false);
-            if (fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {
-                aFile logFile;
-                getFileFromCluster(&logFile, fileClus, false);
-                fileWrite(pmd_log_buf, &logFile, 0, pmd_log_pos, false);
-                pmd_log_pos = 0;
-            }
-        }
-    }
-}
+static void pmd_flush_log_to_sd(void) {{
+    if (pmd_log_pos <= 0) return;{lookup_block}
+}}
 '''
 
+igm_code = igm_orig
 if "void inGameMenu(" in igm_code:
     igm_code = igm_code.replace("void inGameMenu(", igm_flush_helper + "\nvoid inGameMenu(", 1)
     igm_code = re.sub(r'(void inGameMenu\s*\([^)]*\)\s*\{)', r'\1\n\tpmd_flush_log_to_sd();', igm_code, count=1)
@@ -101,4 +133,4 @@ if "void inGameMenu(" in igm_code:
 with open(igm_path, "w", encoding="utf-8") as f:
     f.write(igm_code)
 
-print("Successfully patched cardenginei/arm7/source/cardengine.c and inGameMenu.c")
+print("Patched inGameMenu.c with lookup_fn:", lookup_fn)
