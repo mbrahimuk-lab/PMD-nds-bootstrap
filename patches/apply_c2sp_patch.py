@@ -1,9 +1,7 @@
 ﻿import os, re, glob
 
-# 1. Patch retail/arm9/source/main.cpp (or conf_sd.cpp) to resolve pmd_debug.log cluster via libfat stat()
-#    and store its starting cluster at 0x02FFFE20 (unused NDS header reserved bytes in main RAM)
+# 1. Patch retail/arm9/source/*.cpp to resolve pmd_debug.log cluster via stat() -> 0x02FFFE20
 arm9_candidates = glob.glob("retail/arm9/source/*.cpp") + glob.glob("retail/arm9/source/*.c")
-patched_arm9 = False
 for path in arm9_candidates:
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         src = f.read()
@@ -18,37 +16,35 @@ for path in arm9_candidates:
 '''
         if "#include <sys/stat.h>" not in src:
             src = "#include <sys/stat.h>\n" + src
-        src = src.replace('"fat:/_nds/nds-bootstrap/nds-bootstrap.ini"', '"fat:/_nds/nds-bootstrap/nds-bootstrap.ini"', 1)
-        # Inject right after the first fatInitDefault() or ini load block
         src = re.sub(r'(fatInitDefault\s*\(\s*\)\s*;)', r'\1\n' + hook_arm9, src, count=1)
         with open(path, "w", encoding="utf-8") as f:
             f.write(src)
         print("Patched ARM9 cluster resolver in:", path)
-        patched_arm9 = True
         break
 
-if not patched_arm9:
-    print("WARNING: Could not find ARM9 ini loader to resolve pmd_debug.log cluster!")
-
-# 2. Patch BOTH cardenginei/arm7 and cardenginei/arm7_alt
+# 2. Store ring buffer in shared main RAM (0x02FFFEE0..0x02FFFFDF = 256 bytes, unused NDS header tail)
+#    so cardengine.c and inGameMenu.c (separate binaries) share it without cross-ELF extern symbols.
 ce_files = [
     ("retail/cardenginei/arm7/source/cardengine.c", "retail/cardenginei/arm7/source/inGameMenu.c"),
     ("retail/cardenginei/arm7_alt/source/cardengine.c", "retail/cardenginei/arm7_alt/source/inGameMenu.c"),
 ]
 
 pmd_poll_code = r'''
-// === PMD2 C2SP (Europe) Live Telemetry & Ring Buffer ===
-char pmd_log_buf[512];
-int pmd_log_pos = 0;
+// === PMD2 C2SP (Europe) Telemetry into Shared Header Tail (0x02FFFEE0..0x02FFFFDF) ===
+#define PMD_BUF_ADDR ((volatile u8*)0x02FFFEE0)
+#define PMD_BUF_MAX  240
+#define PMD_POS_ADDR (*(volatile int*)0x02FFFFD8)
 static u32 pmd_frame_tick = 0;
 static u8 pmd_last_floor = 0xFF;
 static u8 pmd_last_dungeon = 0xFF;
 
 static void pmd_append_hex8(u8 val) {
     const char hex[] = "0123456789ABCDEF";
-    if (pmd_log_pos + 3 >= (int)sizeof(pmd_log_buf)) pmd_log_pos = 0;
-    pmd_log_buf[pmd_log_pos++] = hex[(val >> 4) & 0xF];
-    pmd_log_buf[pmd_log_pos++] = hex[val & 0xF];
+    int pos = PMD_POS_ADDR;
+    if (pos < 0 || pos + 3 >= PMD_BUF_MAX) pos = 0;
+    PMD_BUF_ADDR[pos++] = hex[(val >> 4) & 0xF];
+    PMD_BUF_ADDR[pos++] = hex[val & 0xF];
+    PMD_POS_ADDR = pos;
 }
 
 static void pmd_append_hex32(u32 val) {
@@ -59,17 +55,20 @@ static void pmd_append_hex32(u32 val) {
 }
 
 static void pmd_append_str(const char* s) {
+    int pos = PMD_POS_ADDR;
+    if (pos < 0 || pos >= PMD_BUF_MAX) pos = 0;
     while (*s) {
-        if (pmd_log_pos + 2 >= (int)sizeof(pmd_log_buf)) pmd_log_pos = 0;
-        pmd_log_buf[pmd_log_pos++] = *s++;
+        if (pos + 2 >= PMD_BUF_MAX) pos = 0;
+        PMD_BUF_ADDR[pos++] = *s++;
     }
+    PMD_POS_ADDR = pos;
 }
 
 static void pmd_poll_c2sp_telemetry(void) {
-    u32 gameCode = *(vu32*)0x02FFFE0C;
     if (pmd_frame_tick == 0) {
+        PMD_POS_ADDR = 0;
         pmd_append_str("[BOOT] GC:");
-        pmd_append_hex32(gameCode);
+        pmd_append_hex32(*(vu32*)0x02FFFE0C);
         pmd_append_str(" CL:");
         pmd_append_hex32(*(vu32*)0x02FFFE20);
         pmd_append_str("\n");
@@ -78,7 +77,6 @@ static void pmd_poll_c2sp_telemetry(void) {
     pmd_frame_tick++;
     if ((pmd_frame_tick % 60) != 0) return;
 
-    // C2SP (Europe) overlay_0029 DUNGEON_PTR
     u32 dungeonPtr = *(vu32*)0x022AB49C;
     if (dungeonPtr >= 0x02000000 && dungeonPtr < 0x023F0000) {
         u8 dungeonId = *(vu8*)(dungeonPtr + 0x748);
@@ -102,20 +100,20 @@ static void pmd_poll_c2sp_telemetry(void) {
 
 igm_flush_helper = r'''
 #include "my_fat.h"
-extern char pmd_log_buf[512];
-extern int pmd_log_pos;
 static void pmd_flush_log_to_sd(void) {
     u32 fileClus = *(vu32*)0x02FFFE20;
     if (fileClus != 0 && fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {
         aFile logFile;
         getFileFromCluster(&logFile, fileClus, false);
-        int len = (pmd_log_pos > 0) ? pmd_log_pos : 14;
-        if (pmd_log_pos <= 0) {
+        int len = *(volatile int*)0x02FFFFD8;
+        if (len <= 0 || len > 240) {
             const char* ping = "[IGM_PING_OK]\n";
-            for (int i = 0; i < 14; i++) pmd_log_buf[i] = ping[i];
+            volatile u8* dst = (volatile u8*)0x02FFFEE0;
+            for (int i = 0; i < 14; i++) dst[i] = (u8)ping[i];
+            len = 14;
         }
-        fileWrite(pmd_log_buf, &logFile, 0, (u32)len);
-        pmd_log_pos = 0;
+        fileWrite((const char*)0x02FFFEE0, &logFile, 0, (u32)len);
+        *(volatile int*)0x02FFFFD8 = 0;
     }
 }
 '''
