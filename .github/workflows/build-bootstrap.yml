@@ -6,6 +6,29 @@ on:
   workflow_dispatch:
 
 jobs:
+  wifi-test:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build standalone DS Wi-Fi test with stock libnds
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init examples
+          git -C examples fetch --depth 1 https://github.com/devkitPro/nds-examples.git f1ba715a451c6407f8b0f805999d0153062ff552
+          git -C examples show FETCH_HEAD:dswifi/autoconnect/Makefile > wifi-test/Makefile
+          make -C wifi-test 2>&1 | tee radio-build.log || {
+            grep -Ei 'error:|undefined reference|cannot find' radio-build.log | sed 's/^/::error::/'
+            exit 1
+          }
+          test -s wifi-test/wifi-test.nds
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PMD-Live-Link-Radio-Test
+          path: wifi-test/wifi-test.nds
+          if-no-files-found: error
+
   build-nds-bootstrap:
     runs-on: ubuntu-latest
 
