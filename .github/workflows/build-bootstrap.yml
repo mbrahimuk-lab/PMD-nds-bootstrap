@@ -2,58 +2,54 @@ name: Build Custom PMD nds-bootstrap
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   build-nds-bootstrap:
     runs-on: ubuntu-latest
 
+    container:
+      image: devkitpro/devkitarm:latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install basic development tools
+      - name: Verify development environment
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential git make python3 wget
+          set -euo pipefail
+          echo "DEVKITPRO=$DEVKITPRO"
+          echo "DEVKITARM=$DEVKITARM"
+          test -d "$DEVKITARM"
+          command -v make
+          command -v python3
 
-      - name: Install devkitPro without Docker
+      - name: Build legacy libraries and tools
+        shell: bash
         run: |
-          set -e
-          wget -U "dkp-apt" https://apt.devkitpro.org/install-devkitpro-pacman
-          chmod +x install-devkitpro-pacman
-          sudo ./install-devkitpro-pacman
-          sudo dkp-pacman -S --noconfirm nds-dev
+          set -euo pipefail
 
-      - name: Build local tools and legacy libraries
-        run: |
-          set -e
+          mkdir -p /opt/devkitpro/tools/bin
+          gcc -O2 tools/lzss.c -o /opt/devkitpro/tools/bin/lzss
 
-          export DEVKITPRO=/opt/devkitpro
-          export DEVKITARM=/opt/devkitpro/devkitARM
-          export PATH="$DEVKITARM/bin:/opt/devkitpro/tools/bin:$PATH"
-
-          sudo mkdir -p /opt/devkitpro/tools/bin
-
-          gcc -O2 tools/lzss.c -o lzss
-          sudo mv lzss /opt/devkitpro/tools/bin/lzss
-
-          sudo rm -rf /opt/devkitpro/libnds
+          rm -rf /opt/devkitpro/libnds
 
           git clone --depth 1 --branch v1.8.2 https://github.com/devkitPro/libnds.git /tmp/libnds
 
-          make -C /tmp/libnds -j$(nproc)
-          sudo env DEVKITPRO="$DEVKITPRO" DEVKITARM="$DEVKITARM" PATH="$PATH" make -C /tmp/libnds install
+          make -C /tmp/libnds -j"$(nproc)"
+          make -C /tmp/libnds install
 
           git clone --depth 1 https://github.com/devkitPro/libfat.git /tmp/libfat
 
-          make -C /tmp/libfat nds-release -j$(nproc)
-          sudo env DEVKITPRO="$DEVKITPRO" DEVKITARM="$DEVKITARM" PATH="$PATH" make -C /tmp/libfat nds-install
+          make -C /tmp/libfat nds-release -j"$(nproc)"
+          make -C /tmp/libfat nds-install
 
-      - name: Clone and patch nds-bootstrap
+      - name: Clone and validate nds-bootstrap
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
 
@@ -68,21 +64,23 @@ jobs:
           fi
 
       - name: Compile nds-bootstrap
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          export DEVKITPRO=/opt/devkitpro
-          export DEVKITARM=/opt/devkitpro/devkitARM
-          export PATH="$DEVKITARM/bin:/opt/devkitpro/tools/bin:$PATH"
+          export PATH="/opt/devkitpro/tools/bin:$PATH"
 
           make -C upstream package-release
 
-      - name: Verify build output
+      - name: Verify compiled files
+        shell: bash
         run: |
+          set -euo pipefail
+
           test -s upstream/bin/nds-bootstrap-release.nds
           test -s upstream/bin/nds-bootstrap-hb-release.nds
 
-      - name: Upload nds-bootstrap artifacts
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PMD-nds-bootstrap-C2SP
