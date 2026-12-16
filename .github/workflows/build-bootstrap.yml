@@ -14,7 +14,7 @@ jobs:
       - name: Checkout patch repo
         uses: actions/checkout@v4
 
-      - name: Build local lzss compressor & devkitPro libnds v1.8.2
+      - name: Build local lzss compressor, devkitPro libnds v1.8.2 & libfat
         run: |
           mkdir -p /opt/devkitpro/tools/bin
           gcc -O2 tools/lzss.c -o /opt/devkitpro/tools/bin/lzss
@@ -24,13 +24,16 @@ jobs:
           make -C /tmp/libnds -j$(nproc)
           make -C /tmp/libnds install
 
+          git clone --depth 1 https://github.com/devkitPro/libfat.git /tmp/libfat
+          make -C /tmp/libfat/nds -j$(nproc)
+          make -C /tmp/libfat/nds install
+
       - name: Clone upstream nds-bootstrap & apply C2SP telemetry patch
         run: |
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
           cp patches/apply_c2sp_patch.py upstream/
           cd upstream
           python3 apply_c2sp_patch.py
-          # Provide __irq_flagsaux symbol expected by libnds v1.8.2 arm7 startup in hb/arm7
           if [ -f hb/arm7/source/main.c ]; then
             sed -i '1i #include <nds/ndstypes.h>\nvu32 __irq_flagsaux = 0;' hb/arm7/source/main.c
           fi
