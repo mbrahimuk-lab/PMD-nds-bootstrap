@@ -1,6 +1,6 @@
 ﻿import os, re, glob
 
-# 1. Patch retail/arm9/source/*.cpp to resolve pmd_debug.log cluster via stat() -> 0x02FFFE20
+# 1. Patch retail/arm9/source/*.cpp to write a direct boot diagnostic and resolve pmd_debug.log cluster
 arm9_candidates = glob.glob("retail/arm9/source/*.cpp") + glob.glob("retail/arm9/source/*.c")
 for path in arm9_candidates:
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -8,6 +8,12 @@ for path in arm9_candidates:
     if "fatInitDefault()" in src:
         hook_arm9 = r'''
     {
+        FILE* f_test = fopen("fat:/_nds/nds-bootstrap/pmd_debug.log", "r+b");
+        if (f_test) {
+            const char* msg = "[ARM9_FAT_OK]\n";
+            fwrite(msg, 1, 14, f_test);
+            fclose(f_test);
+        }
         struct stat st_pmd;
         if (stat("fat:/_nds/nds-bootstrap/pmd_debug.log", &st_pmd) == 0 && st_pmd.st_ino != 0) {
             *(volatile uint32_t*)0x02FFFE20 = (uint32_t)st_pmd.st_ino;
@@ -19,9 +25,10 @@ for path in arm9_candidates:
         src = src.replace("fatInitDefault();", "fatInitDefault();\n" + hook_arm9, 1)
         with open(path, "w", encoding="utf-8") as f:
             f.write(src)
-        print("Patched ARM9 cluster resolver in:", path)
+        print("Patched ARM9 diagnostic & cluster resolver in:", path)
         break
 
+# 2. Patch BOTH cardenginei/arm7 and cardenginei/arm7_alt using shared NDS header tail RAM (0x02FFFEE0)
 ce_files = [
     ("retail/cardenginei/arm7/source/cardengine.c", "retail/cardenginei/arm7/source/inGameMenu.c"),
     ("retail/cardenginei/arm7_alt/source/cardengine.c", "retail/cardenginei/arm7_alt/source/inGameMenu.c"),
@@ -139,32 +146,14 @@ for ce_path, igm_path in ce_files:
             igm_code = f.read()
         for m in re.finditer(r'^[^\n]*inGameMenu[^\n]*\{', igm_code, re.M):
             print("IGM def in", igm_path, ":", m.group(0))
-        # Match any function definition named inGameMenu (excluding forward declarations ending with ';')
         pattern = r'(^[^\n;]*\binGameMenu\s*\([^)]*\)\s*\{)'
         if re.search(pattern, igm_code, re.M):
-            igm_code = igm_code.replace("void inGameMenu(", igm_flush_helper + "\nvoid inGameMenu(", 1) if "void inGameMenu(" in igm_code else igm_flush_helper + "\n" + igm_code
+            if "void inGameMenu(" in igm_code:
+                igm_code = igm_code.replace("void inGameMenu(", igm_flush_helper + "\nvoid inGameMenu(", 1)
+            else:
+                igm_code = igm_flush_helper + "\n" + igm_code
             igm_code = re.sub(pattern, r'\1\n\tpmd_flush_log_to_sd();', igm_code, count=1, flags=re.M)
         with open(igm_path, "w", encoding="utf-8") as f:
             f.write(igm_code)
-import os, re, glob
 
-arm9_candidates = glob.glob("retail/arm9/source/*.cpp") + glob.glob("retail/arm9/source/*.c")
-for path in arm9_candidates:
-with open(path, "r", encoding="utf-8", errors="ignore") as f:
-    src = f.read()
-if "fatInitDefault()" in src:
-    hook_arm9 = r'''
-{
-    FILE* f_test = fopen("fat:/_nds/nds-bootstrap/pmd_debug.log", "r+b");
-    if (f_test) {
-        const char* msg = "[ARM9_FAT_OK]\n";
-        fwrite(msg, 1, 14, f_test);
-        fclose(f_test);
-    }
-}
-'''
-    src = src.replace("fatInitDefault();", "fatInitDefault();\n" + hook_arm9, 1)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(src)
-    print("Patched ARM9 direct log writer in:", path)
-    break
+print("Patch script completed cleanly.")
