@@ -18,13 +18,12 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
 
-      - name: Install ndstools/gba-tools (lzss) & DS-Homebrew libnds
+      - name: Build lzss tool & DS-Homebrew libnds
         run: |
-          dkp-pacman -Sy --noconfirm ndstools gba-tools 3dstools || true
-          which lzss || (
-            git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools &&
-            cd /tmp/gba-tools && ./autogen.sh && ./configure --prefix=/opt/devkitpro/tools && make && make install
-          )
+          mkdir -p /opt/devkitpro/tools/bin
+          git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools
+          gcc -O2 /tmp/gba-tools/src/lzss.c -o /opt/devkitpro/tools/bin/lzss
+
           rm -rf /opt/devkitpro/libnds
           git clone --depth 1 https://github.com/DS-Homebrew/libnds.git /tmp/libnds || \
             git clone --depth 1 --branch v1.8.0 https://github.com/devkitPro/libnds.git /tmp/libnds
@@ -37,7 +36,7 @@ jobs:
           cd upstream
           python3 apply_c2sp_patch.py
 
-      - name: Compile nds-bootstrap (Sequential to avoid my_dldi.o race)
+      - name: Compile nds-bootstrap (Sequential)
         run: |
           export PATH="/opt/devkitpro/tools/bin:$PATH"
           cd upstream
