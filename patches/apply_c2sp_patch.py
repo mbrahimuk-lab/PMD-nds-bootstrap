@@ -1,6 +1,6 @@
 ﻿import os, re
 
-ce_path = "retail/cardenginei/arm7/source/cardengine.c"
+import glob; ce_path = (glob.glob("retail/cardengine*/arm7/source/cardengine.c"))[0]
 with open(ce_path, "r", encoding="utf-8", errors="ignore") as f:
     code = f.read()
 
@@ -82,3 +82,4 @@ if "inGameMenu" in code:
 with open(ce_path, "w", encoding="utf-8") as f:
     f.write(code)
 print("Successfully patched cardengine.c for C2SP telemetry logging.")
+
