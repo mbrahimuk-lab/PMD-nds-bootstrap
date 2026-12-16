@@ -10,7 +10,7 @@ done
 
 root=upstream/retail/cardenginei
 source_file="$root/arm7/source/cardengine.c"
-for token in PMD_TELEMETRY_FRAME_COUNTER_V1 'pmd_telemetry_tick();'; do
+for token in PMD_TELEMETRY_FRAME_COUNTER_V2 'pmd_telemetry_tick();'; do
   grep -Fq "$token" "$source_file" || { echo "Missing $token in $source_file"; exit 1; }
 done
 echo "Source injection: PRESENT"

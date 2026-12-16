@@ -71,6 +71,7 @@ def check(variant):
     packed = (retail / "nitrofiles" / (name + ".lz77")).read_bytes()
     release = Path("upstream/bin/nds-bootstrap-release.nds").read_bytes()
     require(bool(packed) and packed in release, "Compressed image missing from release")
+    (report / (variant + ".bin")).write_bytes(raw)
     print(f"{variant}: linked layout and release inclusion passed")
 
 

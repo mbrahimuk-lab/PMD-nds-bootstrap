@@ -107,3 +107,18 @@ jobs:
           path: |
             upstream/bin/nds-bootstrap-release.nds
             upstream/bin/nds-bootstrap-hb-release.nds
+
+  exercise-vblank:
+    needs: build-nds-bootstrap
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PMD-Telemetry-Diagnostics
+          path: telemetry-report
+      - name: Exercise linked ARM7 VBlank entries and menu labels
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pmd-test"
+          "$RUNNER_TEMP/pmd-test/bin/pip" install --only-binary=:all: unicorn==2.1.4
+          "$RUNNER_TEMP/pmd-test/bin/python" tools/test-vblank.py telemetry-report
