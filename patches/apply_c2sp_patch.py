@@ -9,7 +9,7 @@ import re
 ROOT = Path(__file__).resolve().parent
 TARGETS = (
     ROOT / 'retail/cardenginei/arm7/source/cardengine.c',
-    ROOT / 'retail/cardenginei/arm7_alt/source/cardengine.c',
+
 )
 MARKER = '/* PMD_C2SP_TELEMETRY_V2 */'
 HANDLER = re.compile(
