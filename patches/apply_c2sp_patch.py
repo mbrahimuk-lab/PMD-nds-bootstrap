@@ -5,7 +5,7 @@ arm9_candidates = glob.glob("retail/arm9/source/*.cpp") + glob.glob("retail/arm9
 for path in arm9_candidates:
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         src = f.read()
-    if "fat:/_nds/nds-bootstrap/nds-bootstrap.ini" in src:
+    if "fatInitDefault()" in src:
         hook_arm9 = r'''
     {
         struct stat st_pmd;
@@ -16,14 +16,12 @@ for path in arm9_candidates:
 '''
         if "#include <sys/stat.h>" not in src:
             src = "#include <sys/stat.h>\n" + src
-        src = re.sub(r'(fatInitDefault\s*\(\s*\)\s*;)', r'\1\n' + hook_arm9, src, count=1)
+        src = src.replace("fatInitDefault();", "fatInitDefault();\n" + hook_arm9, 1)
         with open(path, "w", encoding="utf-8") as f:
             f.write(src)
         print("Patched ARM9 cluster resolver in:", path)
         break
 
-# 2. Store ring buffer in shared main RAM (0x02FFFEE0..0x02FFFFDF = 256 bytes, unused NDS header tail)
-#    so cardengine.c and inGameMenu.c (separate binaries) share it without cross-ELF extern symbols.
 ce_files = [
     ("retail/cardenginei/arm7/source/cardengine.c", "retail/cardenginei/arm7/source/inGameMenu.c"),
     ("retail/cardenginei/arm7_alt/source/cardengine.c", "retail/cardenginei/arm7_alt/source/inGameMenu.c"),
@@ -102,16 +100,22 @@ igm_flush_helper = r'''
 #include "my_fat.h"
 static void pmd_flush_log_to_sd(void) {
     u32 fileClus = *(vu32*)0x02FFFE20;
+    int len = *(volatile int*)0x02FFFFD8;
+    if (len <= 0 || len > 240) {
+        const char* ping = "[IGM_HIT] CL:";
+        volatile u8* dst = (volatile u8*)0x02FFFEE0;
+        int i = 0;
+        while (ping[i]) { dst[i] = (u8)ping[i]; i++; }
+        const char hex[] = "0123456789ABCDEF";
+        for (int b = 28; b >= 0; b -= 4) {
+            dst[i++] = (u8)hex[(fileClus >> b) & 0xF];
+        }
+        dst[i++] = '\n';
+        len = i;
+    }
     if (fileClus != 0 && fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {
         aFile logFile;
         getFileFromCluster(&logFile, fileClus, false);
-        int len = *(volatile int*)0x02FFFFD8;
-        if (len <= 0 || len > 240) {
-            const char* ping = "[IGM_PING_OK]\n";
-            volatile u8* dst = (volatile u8*)0x02FFFEE0;
-            for (int i = 0; i < 14; i++) dst[i] = (u8)ping[i];
-            len = 14;
-        }
         fileWrite((const char*)0x02FFFEE0, &logFile, 0, (u32)len);
         *(volatile int*)0x02FFFFD8 = 0;
     }
@@ -122,19 +126,23 @@ for ce_path, igm_path in ce_files:
     if os.path.exists(ce_path):
         with open(ce_path, "r", encoding="utf-8", errors="ignore") as f:
             ce_code = f.read()
+        for m in re.finditer(r'^[^\n]*my_irqHandler[^\n]*$', ce_code, re.M):
+            print("IRQ sig in", ce_path, ":", m.group(0))
         if "void my_irqHandler" in ce_code:
             ce_code = ce_code.replace("void my_irqHandler", pmd_poll_code + "\nvoid my_irqHandler", 1)
-            ce_code = re.sub(r'(void my_irqHandler\s*\([^)]*\)\s*\{)', r'\1\n\tpmd_poll_c2sp_telemetry();', ce_code, count=1)
+            ce_code = re.sub(r'(void\s+my_irqHandler\s*\([^)]*\)\s*\{)', r'\1\n\tpmd_poll_c2sp_telemetry();', ce_code, count=1)
         with open(ce_path, "w", encoding="utf-8") as f:
             f.write(ce_code)
-        print("Patched:", ce_path)
 
     if os.path.exists(igm_path):
         with open(igm_path, "r", encoding="utf-8", errors="ignore") as f:
             igm_code = f.read()
-        if "void inGameMenu(" in igm_code:
-            igm_code = igm_code.replace("void inGameMenu(", igm_flush_helper + "\nvoid inGameMenu(", 1)
-            igm_code = re.sub(r'(void inGameMenu\s*\([^)]*\)\s*\{)', r'\1\n\tpmd_flush_log_to_sd();', igm_code, count=1)
+        for m in re.finditer(r'^[^\n]*inGameMenu[^\n]*\{', igm_code, re.M):
+            print("IGM def in", igm_path, ":", m.group(0))
+        # Match any function definition named inGameMenu (excluding forward declarations ending with ';')
+        pattern = r'(^[^\n;]*\binGameMenu\s*\([^)]*\)\s*\{)'
+        if re.search(pattern, igm_code, re.M):
+            igm_code = igm_code.replace("void inGameMenu(", igm_flush_helper + "\nvoid inGameMenu(", 1) if "void inGameMenu(" in igm_code else igm_flush_helper + "\n" + igm_code
+            igm_code = re.sub(pattern, r'\1\n\tpmd_flush_log_to_sd();', igm_code, count=1, flags=re.M)
         with open(igm_path, "w", encoding="utf-8") as f:
             f.write(igm_code)
-        print("Patched:", igm_path)
