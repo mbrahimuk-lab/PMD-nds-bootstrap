@@ -35,7 +35,7 @@ jobs:
           cd upstream
           python3 apply_c2sp_patch.py
           if [ -f hb/arm7/source/main.c ]; then
-            sed -i '1i #include <nds/ndstypes.h>\nvu32 __irq_flagsaux = 0;' hb/arm7/source/main.c
+            sed -i '1i #include <nds/ndstypes.h>\nvuint32 __irq_flagsaux[1] = {0};' hb/arm7/source/main.c
           fi
 
       - name: Compile nds-bootstrap (Sequential)
@@ -44,11 +44,19 @@ jobs:
           cd upstream
           make
 
+      - name: Stage Custom nds-bootstrap-release.nds
+        run: |
+          cp upstream/retail/bin/nds-bootstrap.nds upstream/nds-bootstrap-release.nds
+          if [ -f upstream/hb/bin/nds-bootstrap.nds ]; then
+            cp upstream/hb/bin/nds-bootstrap.nds upstream/nds-bootstrap-hb-release.nds
+          fi
+
       - name: Upload Custom nds-bootstrap Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PMD-nds-bootstrap-C2SP
           path: |
             upstream/nds-bootstrap-release.nds
-            upstream/nds-bootstrap-nightly.nds
+            upstream/nds-bootstrap-hb-release.nds
+
 
