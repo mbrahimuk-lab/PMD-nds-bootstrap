@@ -1,8 +1,8 @@
-﻿name: Build Custom PMD nds-bootstrap
+name: Build Custom PMD nds-bootstrap
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
@@ -11,52 +11,50 @@ jobs:
     container:
       image: devkitpro/devkitarm:latest
     steps:
-      - name: Checkout patch repo
+      - name: Checkout patch repository
         uses: actions/checkout@v4
 
-      - name: Build local lzss compressor, devkitPro libnds v1.8.2 & libfat
+      - name: Build local tools and required legacy libraries
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p /opt/devkitpro/tools/bin
           gcc -O2 tools/lzss.c -o /opt/devkitpro/tools/bin/lzss
-
           rm -rf /opt/devkitpro/libnds
           git clone --depth 1 --branch v1.8.2 https://github.com/devkitPro/libnds.git /tmp/libnds
-          make -C /tmp/libnds -j$(nproc)
+          make -C /tmp/libnds -j"$(nproc)"
           make -C /tmp/libnds install
-
           git clone --depth 1 https://github.com/devkitPro/libfat.git /tmp/libfat
-          make -C /tmp/libfat nds-release -j$(nproc)
+          make -C /tmp/libfat nds-release -j"$(nproc)"
           make -C /tmp/libfat nds-install
 
-      - name: Clone upstream nds-bootstrap & apply C2SP telemetry patch
+      - name: Clone upstream and apply validated telemetry patch
+        shell: bash
         run: |
+          set -euo pipefail
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
-          cp patches/apply_c2sp_patch.py upstream/
+          cp patches/apply_c2sp_patch.py upstream/apply_c2sp_patch.py
           cd upstream
+          git rev-parse HEAD
           python3 apply_c2sp_patch.py
           if [ -f hb/arm7/source/main.c ]; then
             sed -i '1i #include <nds/ndstypes.h>\nvuint32 __irq_flagsaux[1] = {0};' hb/arm7/source/main.c
           fi
 
-      - name: Compile nds-bootstrap (Sequential)
+      - name: Compile release package
+        shell: bash
         run: |
+          set -euo pipefail
           export PATH="/opt/devkitpro/tools/bin:$PATH"
-          cd upstream
-          make
+          make -C upstream package-release
+          test -s upstream/bin/nds-bootstrap-release.nds
+          test -s upstream/bin/nds-bootstrap-hb-release.nds
 
-      - name: Stage Custom nds-bootstrap-release.nds
-        run: |
-          cp upstream/retail/bin/nds-bootstrap.nds upstream/nds-bootstrap-release.nds
-          if [ -f upstream/hb/bin/nds-bootstrap.nds ]; then
-            cp upstream/hb/bin/nds-bootstrap.nds upstream/nds-bootstrap-hb-release.nds
-          fi
-
-      - name: Upload Custom nds-bootstrap Artifact
+      - name: Upload custom nds-bootstrap release artefacts
         uses: actions/upload-artifact@v4
         with:
           name: PMD-nds-bootstrap-C2SP
+          if-no-files-found: error
           path: |
-            upstream/nds-bootstrap-release.nds
-            upstream/nds-bootstrap-hb-release.nds
-
-
+            upstream/bin/nds-bootstrap-release.nds
+            upstream/bin/nds-bootstrap-hb-release.nds
