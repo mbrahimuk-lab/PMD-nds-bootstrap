@@ -113,6 +113,36 @@ jobs:
           name: PMD-Telemetry-Diagnostics
           if-no-files-found: error
           path: telemetry-report/report.txt
+      - name: Inspect ARM7 object symbols directly
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "===== PMD ARM7 OBJECT INSPECTION ====="
+
+          command -v arm-none-eabi-nm
+          command -v arm-none-eabi-objdump
+
+          for object in \
+            upstream/retail/cardenginei/arm7/build/cardengine.o \
+            upstream/retail/cardenginei/arm7_alt/build/cardengine.o
+          do
+            echo ""
+            echo "OBJECT: $object"
+
+            test -s "$object"
+
+            echo "TELEMETRY SYMBOLS:"
+            arm-none-eabi-nm -a "$object" | grep -E \
+              'pmd_frame_count|pmd_telemetry_tick' || true
+
+            echo "OBJECT SECTIONS:"
+            arm-none-eabi-objdump -h "$object"
+
+            echo "VBLANK SYMBOL:"
+            arm-none-eabi-nm -a "$object" | grep \
+              'myIrqHandlerVBlank' || true
+          done
       - name: Verify compiled files
         shell: bash
         run: |
