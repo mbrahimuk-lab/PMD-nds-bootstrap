@@ -18,6 +18,13 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
 
+      - name: Install classic devkitPro libnds (1.8.x) required by nds-bootstrap
+        run: |
+          rm -rf /opt/devkitpro/libnds
+          git clone --depth 1 --branch v1.8.2 https://github.com/devkitPro/libnds.git /tmp/libnds
+          make -C /tmp/libnds -j$(nproc)
+          make -C /tmp/libnds install
+
       - name: Apply C2SP PMD Telemetry & SD Logger Patch
         run: |
           cp patches/apply_c2sp_patch.py upstream/
