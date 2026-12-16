@@ -25,8 +25,8 @@ jobs:
           make -C /tmp/libnds install
 
           git clone --depth 1 https://github.com/devkitPro/libfat.git /tmp/libfat
-          make -C /tmp/libfat/nds -j$(nproc)
-          make -C /tmp/libfat/nds install
+          make -C /tmp/libfat nds-release -j$(nproc)
+          make -C /tmp/libfat nds-install
 
       - name: Clone upstream nds-bootstrap & apply C2SP telemetry patch
         run: |
@@ -51,3 +51,4 @@ jobs:
           path: |
             upstream/nds-bootstrap-release.nds
             upstream/nds-bootstrap-nightly.nds
+
