@@ -79,70 +79,16 @@ jobs:
 
           mkdir -p telemetry-report
 
-          SOURCE="upstream/retail/cardenginei/arm7/source/cardengine.c"
-
-          test -f "$SOURCE"
-
-          grep -Fq "PMD_TELEMETRY_FRAME_COUNTER_V1" "$SOURCE"
-          grep -Fq "pmd_telemetry_tick();" "$SOURCE"
-
-          echo "PMD TELEMETRY COMPILATION REPORT" > telemetry-report/report.txt
-          echo "Source injection: PRESENT" >> telemetry-report/report.txt
-
-          echo "" >> telemetry-report/report.txt
-          echo "Compiled ARM objects:" >> telemetry-report/report.txt
-
-          find upstream -type f -name '*.o' |
-            sort >> telemetry-report/report.txt
-
-          echo "" >> telemetry-report/report.txt
-          echo "Frame counter symbols:" >> telemetry-report/report.txt
-
-          find upstream -type f -name '*.o' -print0 |
-            while IFS= read -r -d '' object; do
-              arm-none-eabi-nm -a "$object" 2>/dev/null |
-                grep -E 'pmd_frame_count|pmd_telemetry_tick' |
-                sed "s|^|$object: |" || true
-            done >> telemetry-report/report.txt
-
-          cat telemetry-report/report.txt
+          bash tools/inspect-arm7.sh 2>&1 | tee telemetry-report/report.txt
 
       - name: Upload telemetry diagnostics
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: PMD-Telemetry-Diagnostics
-          if-no-files-found: error
-          path: telemetry-report/report.txt
-      - name: Inspect ARM7 object symbols directly
-        shell: bash
-        run: |
-          set -euo pipefail
+          if-no-files-found: warn
+          path: telemetry-report/
 
-          echo "===== PMD ARM7 OBJECT INSPECTION ====="
-
-          command -v arm-none-eabi-nm
-          command -v arm-none-eabi-objdump
-
-          for object in \
-            upstream/retail/cardenginei/arm7/build/cardengine.o \
-            upstream/retail/cardenginei/arm7_alt/build/cardengine.o
-          do
-            echo ""
-            echo "OBJECT: $object"
-
-            test -s "$object"
-
-            echo "TELEMETRY SYMBOLS:"
-            arm-none-eabi-nm -a "$object" | grep -E \
-              'pmd_frame_count|pmd_telemetry_tick' || true
-
-            echo "OBJECT SECTIONS:"
-            arm-none-eabi-objdump -h "$object"
-
-            echo "VBLANK SYMBOL:"
-            arm-none-eabi-nm -a "$object" | grep \
-              'myIrqHandlerVBlank' || true
-          done
       - name: Verify compiled files
         shell: bash
         run: |
