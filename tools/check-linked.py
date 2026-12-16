@@ -39,14 +39,12 @@ def check(variant):
     handler = address("myIrqHandlerVBlank", r"[0-9a-f]+ [tT]")
     end = address("__bss_end")
     stack = address("__sp_usr")
-    print(f"{variant}: base={base:#010x} VBlank={handler:#010x} counter={counter:#010x} "
+    print(f"::notice::{variant}: base={base:#010x} VBlank={handler:#010x} counter={counter:#010x} "
           f"bss_end={end:#010x} sp_usr={stack:#010x} top={top:#010x} gap={stack-end}")
     require(address("__text_start") == base and address("__vram_top") == top, "Wrong region")
     require(base <= handler < address("__text_end") <= address("__data_start")
             <= counter < counter + 4 <= address("__data_end") <= address("__bss_start")
             <= end < stack == top - 0x260 and counter % 4 == 0, "Invalid layout")
-    require(re.search(r"\bblx?\s+[0-9a-f]+ <myIrqHandlerVBlank>", assembly),
-            "Missing linked VBlank call")
     raw = (retail / "nitrofiles_dec" / (name + ".bin")).read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "linked.bin"
@@ -55,6 +53,21 @@ def check(variant):
     require(len(raw) <= stack - base and int.from_bytes(raw[:4], "little") == base,
             "Invalid loader destination or image size")
     require(raw[counter-base:counter-base+4] == bytes(4), "Counter not initialized")
+    # card_engine_header.s pushes registers, then calls the Thumb C handler.
+    # Decode the specific ARM BL and the GNU ld interworking stub it targets.
+    def word(pc):
+        require(base <= pc <= base + len(raw) - 4, "Instruction outside image")
+        return int.from_bytes(raw[pc-base:pc-base+4], "little")
+
+    call = address("code_handler_start_vblank") + 4
+    op = word(call)
+    require(op >> 24 == 0xEB, f"Expected ARM BL at {call:#x}, found {op:#x}")
+    offset = ((op & 0xFFFFFF) ^ 0x800000) - 0x800000
+    stub = call + 8 + offset * 4
+    # ldr ip, [pc, #0] / bx ip / Thumb entry address
+    words = [word(stub + i) for i in (0, 4, 8)]
+    require(words == [0xE59FC000, 0xE12FFF1C, handler | 1],
+            f"Unexpected VBlank stub at {stub:#x}: {list(map(hex, words))}")
     packed = (retail / "nitrofiles" / (name + ".lz77")).read_bytes()
     release = Path("upstream/bin/nds-bootstrap-release.nds").read_bytes()
     require(bool(packed) and packed in release, "Compressed image missing from release")
@@ -62,4 +75,8 @@ def check(variant):
 
 
 if __name__ == "__main__":
-    check(sys.argv[1])
+    try:
+        check(sys.argv[1])
+    except Exception as exc:
+        print(f"::error::{sys.argv[1]}: {exc}")
+        raise
