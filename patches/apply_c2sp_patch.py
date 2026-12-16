@@ -67,6 +67,7 @@ with open(igm_path, "r", encoding="utf-8", errors="ignore") as f:
     igm_code = f.read()
 
 igm_flush_helper = r'''
+#include "my_fat.h"
 extern char pmd_log_buf[512];
 extern int pmd_log_pos;
 static void pmd_flush_log_to_sd(void) {
@@ -87,3 +88,4 @@ with open(igm_path, "w", encoding="utf-8") as f:
     f.write(igm_code)
 
 print("Successfully patched cardenginei/arm7/source/cardengine.c and inGameMenu.c")
+
