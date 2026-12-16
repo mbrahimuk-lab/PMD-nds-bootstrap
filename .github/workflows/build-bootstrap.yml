@@ -18,10 +18,16 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
 
-      - name: Install classic devkitPro libnds (1.8.x) required by nds-bootstrap
+      - name: Install ndstools/gba-tools (lzss) & DS-Homebrew libnds
         run: |
+          dkp-pacman -Sy --noconfirm ndstools gba-tools 3dstools || true
+          which lzss || (
+            git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools &&
+            cd /tmp/gba-tools && ./autogen.sh && ./configure --prefix=/opt/devkitpro/tools && make && make install
+          )
           rm -rf /opt/devkitpro/libnds
-          git clone --depth 1 --branch v1.8.2 https://github.com/devkitPro/libnds.git /tmp/libnds
+          git clone --depth 1 https://github.com/DS-Homebrew/libnds.git /tmp/libnds || \
+            git clone --depth 1 --branch v1.8.0 https://github.com/devkitPro/libnds.git /tmp/libnds
           make -C /tmp/libnds -j$(nproc)
           make -C /tmp/libnds install
 
@@ -31,10 +37,11 @@ jobs:
           cd upstream
           python3 apply_c2sp_patch.py
 
-      - name: Compile nds-bootstrap
+      - name: Compile nds-bootstrap (Sequential to avoid my_dldi.o race)
         run: |
+          export PATH="/opt/devkitpro/tools/bin:$PATH"
           cd upstream
-          make -j$(nproc)
+          make
 
       - name: Upload Custom nds-bootstrap Artifact
         uses: actions/upload-artifact@v4
