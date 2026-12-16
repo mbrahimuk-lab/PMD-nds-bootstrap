@@ -1,5 +1,5 @@
 """
-PMDSkyHelper ARM7 telemetry - experimental frame counter.
+PMDSkyHelper ARM7 telemetry - C2SP read-only dungeon snapshot on menu entry.
 
 Uses compiler-allocated storage.
 Checks the header game code and temporarily labels the loaded bootstrap menu.
@@ -37,15 +37,43 @@ static void pmd_telemetry_tick(void)
 static unsigned char pmd_saved_version[sizeof(igmText->version)];
 static bool pmd_showing;
 
+/* EU overlay 29 and dungeon.h, see TELEMETRY.md. Never follow a game-supplied address. */
+static __attribute__((noinline, noclone)) bool pmd_packet(unsigned char *out)
+{
+    const volatile unsigned int *working = (const volatile unsigned int *)0x02354138;
+    const volatile unsigned int *master = (const volatile unsigned int *)0x0235413C;
+    const unsigned int base = 0x021BA674;
+    if (*working != base || *master != base) return false;
+    const volatile unsigned short *pair = (const volatile unsigned short *)(base + 0x748);
+    unsigned short sample = *pair;
+    unsigned int id = sample & 255, floor = sample >> 8;
+    if (!id || id > 212 || id == 105 || id == 106 || (id >= 171 && id <= 173)
+        || !floor || floor > 99 || *pair != sample || *working != base || *master != base)
+        return false;
+    unsigned int frame = pmd_frame_count;
+    out[0] = 'P'; out[1] = 'M'; out[2] = 'D'; out[3] = '1';
+    for (int i = 0; i < 4; ++i) out[4+i] = frame >> (8*i);
+    out[8] = id;
+    out[9] = floor;
+    return true;
+}
+
 static __attribute__((noinline, noclone)) void pmd_label(unsigned char *out)
 {
+    unsigned char packet[10];
+    bool valid = pmd_packet(packet);
     unsigned int value = pmd_frame_count;
-    out[0] = 'P'; out[1] = 'M'; out[2] = 'D'; out[3] = ' ';
-    for (int i = 13; i >= 4; --i) {
+    out[0] = 'V';
+    for (int i = 10; i >= 1; --i) {
         out[i] = '0' + value % 10;
         value /= 10;
     }
-    out[14] = 0;
+    out[11] = ' '; out[12] = 'D'; out[16] = 'F'; out[19] = 0;
+    out[13] = valid ? '0' + packet[8] / 100 : '-';
+    out[14] = valid ? '0' + packet[8] / 10 % 10 : '-';
+    out[15] = valid ? '0' + packet[8] % 10 : '-';
+    out[17] = valid ? '0' + packet[9] / 10 : '-';
+    out[18] = valid ? '0' + packet[9] % 10 : '-';
 }
 #endif
 """
@@ -126,7 +154,7 @@ def main():
     TARGET.write_text(source, encoding="utf-8")
 
     print("PMD frame counter installed.")
-    print("C2SP in-game menu counter enabled.")
+    print("C2SP in-game menu counter and guarded dungeon snapshot enabled.")
     print("No fixed telemetry RAM address used.")
 
 
