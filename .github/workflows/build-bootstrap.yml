@@ -14,18 +14,10 @@ jobs:
       - name: Checkout patch repo
         uses: actions/checkout@v4
 
-      - name: Clone upstream nds-bootstrap
-        run: |
-          git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
-
-      - name: Ensure lzss tool & DS-Homebrew libnds
+      - name: Build local lzss compressor & DS-Homebrew libnds
         run: |
           mkdir -p /opt/devkitpro/tools/bin
-          if [ ! -x /opt/devkitpro/tools/bin/lzss ]; then
-            git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools
-            LZSS_SRC=$(find /tmp/gba-tools -name "lzss.c" | head -n 1)
-            gcc -O2 "$LZSS_SRC" -o /opt/devkitpro/tools/bin/lzss
-          fi
+          gcc -O2 tools/lzss.c -o /opt/devkitpro/tools/bin/lzss
 
           rm -rf /opt/devkitpro/libnds
           git clone --depth 1 https://github.com/DS-Homebrew/libnds.git /tmp/libnds || \
@@ -33,8 +25,9 @@ jobs:
           make -C /tmp/libnds -j$(nproc)
           make -C /tmp/libnds install
 
-      - name: Apply C2SP PMD Telemetry & SD Logger Patch
+      - name: Clone upstream nds-bootstrap & apply C2SP telemetry patch
         run: |
+          git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
           cp patches/apply_c2sp_patch.py upstream/
           cd upstream
           python3 apply_c2sp_patch.py
