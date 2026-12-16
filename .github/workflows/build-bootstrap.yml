@@ -18,11 +18,14 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/DS-Homebrew/nds-bootstrap.git upstream
 
-      - name: Build lzss tool & DS-Homebrew libnds
+      - name: Ensure lzss tool & DS-Homebrew libnds
         run: |
           mkdir -p /opt/devkitpro/tools/bin
-          git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools
-          gcc -O2 /tmp/gba-tools/src/lzss.c -o /opt/devkitpro/tools/bin/lzss
+          if [ ! -x /opt/devkitpro/tools/bin/lzss ]; then
+            git clone --depth 1 https://github.com/devkitPro/gba-tools.git /tmp/gba-tools
+            LZSS_SRC=$(find /tmp/gba-tools -name "lzss.c" | head -n 1)
+            gcc -O2 "$LZSS_SRC" -o /opt/devkitpro/tools/bin/lzss
+          fi
 
           rm -rf /opt/devkitpro/libnds
           git clone --depth 1 https://github.com/DS-Homebrew/libnds.git /tmp/libnds || \
