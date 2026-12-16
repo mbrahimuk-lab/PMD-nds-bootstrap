@@ -2,11 +2,18 @@
 
 ce_path = "retail/cardenginei/arm7/source/cardengine.c"
 igm_path = "retail/cardenginei/arm7/source/inGameMenu.c"
+fat_h_path = "retail/common/include_fat/my_fat.h"
+
+with open(fat_h_path, "r", encoding="utf-8", errors="ignore") as f:
+    fat_h = f.read()
+print("=== my_fat.h declarations ===")
+for line in fat_h.splitlines():
+    if "Cluster" in line or "fileWrite" in line or "aFile" in line:
+        print(line)
 
 with open(ce_path, "r", encoding="utf-8", errors="ignore") as f:
     ce_code = f.read()
 
-# Lightweight 512-byte ring buffer in cardengine.c (no heavy stdio.h overhead)
 pmd_poll_code = r'''
 // === PMD2 C2SP (Europe) Lightweight Telemetry Ring Buffer ===
 char pmd_log_buf[512];
@@ -30,7 +37,6 @@ static void pmd_append_str(const char* s) {
 }
 
 static void pmd_poll_c2sp_telemetry(void) {
-    // NDS header gameCode at 0x02FFFE0C: "C2SP" = 0x50533243
     if (*(vu32*)0x02FFFE0C != 0x50533243) return;
 
     pmd_frame_tick++;
@@ -62,20 +68,28 @@ if "void my_irqHandler" in ce_code:
 with open(ce_path, "w", encoding="utf-8") as f:
     f.write(ce_code)
 
-# Hook the actual definition of inGameMenu(void) in inGameMenu.c using nds-bootstrap's native FAT fileWrite
 with open(igm_path, "r", encoding="utf-8", errors="ignore") as f:
     igm_code = f.read()
 
+# Use findCluster (declared in my_fat.h) and 3-arg getFileFromCluster(&logFile, clus, false)
 igm_flush_helper = r'''
 #include "my_fat.h"
 extern char pmd_log_buf[512];
 extern int pmd_log_pos;
 static void pmd_flush_log_to_sd(void) {
     if (pmd_log_pos <= 0) return;
-    aFile logFile = getFileFromCluster(getClusterFromPath("sd:/_nds/nds-bootstrap/pmd_debug.log"));
-    if (logFile.firstCluster != CLUSTER_FREE && logFile.firstCluster != CLUSTER_EOF) {
-        fileWrite(pmd_log_buf, &logFile, 0, pmd_log_pos);
-        pmd_log_pos = 0;
+    u32 dirClus = findCluster("_nds", 0, false);
+    if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {
+        dirClus = findCluster("nds-bootstrap", dirClus, false);
+        if (dirClus != CLUSTER_FREE && dirClus != CLUSTER_EOF) {
+            u32 fileClus = findCluster("pmd_debug.log", dirClus, false);
+            if (fileClus != CLUSTER_FREE && fileClus != CLUSTER_EOF) {
+                aFile logFile;
+                getFileFromCluster(&logFile, fileClus, false);
+                fileWrite(pmd_log_buf, &logFile, 0, pmd_log_pos, false);
+                pmd_log_pos = 0;
+            }
+        }
     }
 }
 '''
@@ -88,4 +102,3 @@ with open(igm_path, "w", encoding="utf-8") as f:
     f.write(igm_code)
 
 print("Successfully patched cardenginei/arm7/source/cardengine.c and inGameMenu.c")
-
