@@ -231,23 +231,31 @@ static int connect_phone(void) {
     int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     if (rc != 0) {
         if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+            int err = errno;
             close(fd);
-            log_bottom("ERR: Cannot reach iPhone :49521");
+            char msg[96];
+            snprintf(msg, sizeof(msg), "ERR: connect failed (errno=%d)", err);
+            log_bottom(msg);
             log_bottom("Open Tools -> 3DS Sync -> Start!");
             return -1;
         }
-        if (!wait_socket(fd, POLLOUT, 5000)) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 5000);
+        if (pr <= 0) {
             close(fd);
             log_bottom("ERR: Timed out reaching :49521");
             log_bottom("Open Tools -> 3DS Sync -> Start!");
             return -1;
         }
-        int so_err = 0;
-        socklen_t so_len = sizeof(so_err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
             close(fd);
-            log_bottom("ERR: Connection refused :49521");
-            log_bottom("Open Tools -> 3DS Sync -> Start!");
+            char msg[96];
+            snprintf(msg, sizeof(msg), "ERR: Refused/closed (rev=0x%x)", (unsigned)pfd.revents);
+            log_bottom(msg);
+            log_bottom("Keep iPhone awake on 3DS Sync!");
             return -1;
         }
     }
