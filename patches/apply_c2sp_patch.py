@@ -1,9 +1,23 @@
 """
-PMDSkyHelper ARM7 telemetry - C2SP read-only dungeon snapshot on menu entry.
+PMDSkyHelper ARM7 telemetry + automatic TWL WPA2 PMD2 Live Link overlay patch.
 
-Uses compiler-allocated storage.
-Checks the header game code and temporarily labels the loaded bootstrap menu.
-Does not transmit data.
+Patches upstream nds-bootstrap (pinned 754e9dc):
+  1. retail/cardenginei/arm7/source/cardengine.c:
+       - Compiler-allocated pmd_frame_count, guarded PMD1/PMD2 snapshot builders,
+         stack-lean pmd_stats_label, and lightweight (~300 B) loader/hooks for the
+         standalone TWL WPA2 Live Link overlay at 0x0DF60000 (3DS C2SP only).
+  2. retail/cardenginei/arm7/source/inGameMenu.c:
+       - X toggles banner between Dungeon Stats and Live Link Wi-Fi status;
+         Y toggles Live Link ON/OFF; SELECT forces clean reconnect.
+  3. retail/cardenginei/arm9_igm/source/inGameMenu.c:
+       - Invalidates ARM9 D-cache for igmText.version + igmText.ndsBootstrap
+         before drawing main menu so live ARM7 status updates appear immediately.
+  4. retail/arm9/source/conf_sd.cpp:
+       - For 3DS + C2SP, loads nitro:/pmd_wifi.bin and sd:/3ds/PMD-Sky-Sync/phone_ip.txt
+         into unused TWL pagefile.sys slot 0x5A0000 (64 KiB).
+  5. retail/bootloaderi/source/arm7/hook_arm9.c:
+       - For 3DS + C2SP, caps the 32 MiB ROM cache strictly below 0x0DF60000 so
+         0x0DF60000..0x0DF7FFFF (128 KiB) is permanently reserved for the overlay.
 """
 
 from pathlib import Path
@@ -11,9 +25,14 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 
-TARGET = ROOT / "retail/cardenginei/arm7/source/cardengine.c"
+TARGET_CE7      = ROOT / "retail/cardenginei/arm7/source/cardengine.c"
+TARGET_IGM7     = ROOT / "retail/cardenginei/arm7/source/inGameMenu.c"
+TARGET_IGM9     = ROOT / "retail/cardenginei/arm9_igm/source/inGameMenu.c"
+TARGET_CONF     = ROOT / "retail/arm9/source/conf_sd.cpp"
+TARGET_HOOK9    = ROOT / "retail/bootloaderi/source/arm7/hook_arm9.c"
 
 MARKER = "PMD_TELEMETRY_FRAME_COUNTER_V2"
+WIFI_MARKER = "PMD_WIFI_OVERLAY_V1"
 
 HEADER = re.compile(
     r"\bvoid\s+myIrqHandlerVBlank\s*"
@@ -23,6 +42,7 @@ HEADER = re.compile(
 
 TELEMETRY = """
 /* PMD_TELEMETRY_FRAME_COUNTER_V2 */
+/* PMD_WIFI_OVERLAY_V1 */
 
 /* Storage owned by this compiled component. */
 static volatile unsigned int pmd_frame_count
@@ -37,6 +57,26 @@ static void pmd_telemetry_tick(void)
 static unsigned char pmd_saved_version[sizeof(igmText->version)];
 static unsigned char pmd_saved_banner[sizeof(igmText->ndsBootstrap)];
 static bool pmd_showing;
+
+typedef bool (*pmd_pkt_v2_fn_t)(unsigned char *out288);
+typedef void (*pmd_wifi_tick_fn_t)(u32 frame, pmd_pkt_v2_fn_t pkt_fn);
+typedef void (*pmd_wifi_ctrl_fn_t)(u32 cmd, unsigned char *status14);
+
+typedef struct {
+    u32 magic;
+    u32 version;
+    u32 bss_start;
+    u32 bss_end;
+    u8  phone_ip[4];
+    u16 phone_port;
+    u16 flags;
+    pmd_wifi_tick_fn_t fn_tick;
+    pmd_wifi_ctrl_fn_t fn_ctrl;
+} PmdWifiOverlayHdr;
+
+static bool pmd_wifi_ready;
+static bool pmd_banner_wifi;
+static u32  pmd_prev_keys;
 
 static void pmd_put_u16(unsigned char *p, unsigned int v)
 {
@@ -244,6 +284,67 @@ static __attribute__((used, noinline, noclone)) void pmd_stats_label(unsigned ch
     out[11] = (unsigned char)('0' + (tiles / 10) % 10);
     out[12] = (unsigned char)('0' + tiles % 10);
 }
+
+static void pmd_wifi_load_overlay(void)
+{
+    if (pmd_wifi_ready || consoleModel == 0 || strncmp(ndsHeader->gameCode, "C2SP", 4) != 0)
+        return;
+    if (fileRead((char*)0x0DF60000, &pageFile, 0x5A0000, 0x10000) < 32)
+        return;
+    const PmdWifiOverlayHdr *h = (const PmdWifiOverlayHdr *)0x0DF60000;
+    if (h->magic != 0x57444D50u || h->version != 1u ||
+        h->bss_start < 0x0DF60000u || h->bss_end > 0x0DF80000u ||
+        h->bss_end < h->bss_start || !h->fn_tick || !h->fn_ctrl)
+        return;
+    toncset((u8*)h->bss_start, 0, h->bss_end - h->bss_start);
+    pmd_wifi_ready = true;
+}
+
+static void pmd_wifi_vblank_step(void)
+{
+    if (!pmd_wifi_ready || saveTimer != 0 || wifiIrq || REG_WIFIIRQ != 0)
+        return;
+    const PmdWifiOverlayHdr *h = (const PmdWifiOverlayHdr *)0x0DF60000;
+    h->fn_tick(pmd_frame_count, pmd_packet_v2);
+}
+
+void pmd_menu_poll(u32 keys, volatile int *refresh, vu32 *statusWord)
+{
+    if (!pmd_showing) return;
+    u32 pressed = keys & ~pmd_prev_keys;
+    pmd_prev_keys = keys;
+    const PmdWifiOverlayHdr *h = (const PmdWifiOverlayHdr *)0x0DF60000;
+    bool redraw = false;
+
+    if (pressed & BIT(10)) { /* KEY_X: toggle Stats <-> Wi-Fi Live Link banner */
+        pmd_banner_wifi = !pmd_banner_wifi;
+        if (pmd_banner_wifi && pmd_wifi_ready) {
+            h->fn_ctrl(0u, igmText->ndsBootstrap);
+        } else {
+            pmd_stats_label(igmText->ndsBootstrap);
+        }
+        redraw = true;
+    } else if (pmd_banner_wifi && pmd_wifi_ready && (pressed & BIT(11))) { /* KEY_Y: ON/OFF */
+        h->fn_ctrl(1u, igmText->ndsBootstrap);
+        redraw = true;
+    } else if (pmd_banner_wifi && pmd_wifi_ready && (pressed & BIT(2))) { /* KEY_SELECT: reconnect */
+        h->fn_ctrl(2u, igmText->ndsBootstrap);
+        redraw = true;
+    }
+
+    if (pmd_banner_wifi && pmd_wifi_ready) {
+        pmd_frame_count++;
+        pmd_wifi_vblank_step();
+        if (refresh && *refresh == 0) {
+            h->fn_ctrl(0u, igmText->ndsBootstrap);
+            redraw = true;
+        }
+    }
+
+    if (redraw && statusWord) {
+        *statusWord ^= (1u << 31);
+    }
+}
 #endif
 """
 
@@ -255,12 +356,18 @@ DISPLAY = """
                    !strncmp(ndsHeader->gameCode, "C2SP", 4) &&
                    !strncmp((char*)igmText->ndsBootstrap, "nds-bootstrap", 13));
     if (pmd_showing) {
+        pmd_prev_keys = 0xFFFFFFFFu;
         for (unsigned i = 0; i < sizeof(pmd_saved_version); ++i)
             pmd_saved_version[i] = igmText->version[i];
         for (unsigned i = 0; i < sizeof(pmd_saved_banner); ++i)
             pmd_saved_banner[i] = igmText->ndsBootstrap[i];
         pmd_label(igmText->version);
-        pmd_stats_label(igmText->ndsBootstrap);
+        if (pmd_banner_wifi && pmd_wifi_ready) {
+            const PmdWifiOverlayHdr *h = (const PmdWifiOverlayHdr *)0x0DF60000;
+            h->fn_ctrl(0u, igmText->ndsBootstrap);
+        } else {
+            pmd_stats_label(igmText->ndsBootstrap);
+        }
     }
 #endif
 """
@@ -276,60 +383,193 @@ RESTORE = """
 #endif
 """
 
+DRIVE_INIT_HEAD_ANCHOR = "static void driveInitialize(void) {"
+DRIVE_INIT_HEAD_PATCH = """#ifndef TWLSDK
+static void pmd_wifi_load_overlay(void);
+#endif
 
-def main():
-    if not TARGET.is_file():
-        raise RuntimeError(
-            f"Required ARM7 source missing: {TARGET}"
-        )
+static void driveInitialize(void) {"""
 
-    source = TARGET.read_text(encoding="utf-8")
+DRIVE_INIT_ANCHOR = "\tdriveInited = true;"
+DRIVE_INIT_PATCH = """\t#ifndef TWLSDK
+\tpmd_wifi_load_overlay();
+\t#endif
+\tdriveInited = true;"""
 
+VBLANK_END_ANCHOR = "\tif (sharedAddr[0] == 0x524F5245) { // 'EROR'"
+VBLANK_END_PATCH = """\t#ifndef TWLSDK
+\tif (!readOngoing) pmd_wifi_vblank_step();
+\t#endif
+
+\tif (sharedAddr[0] == 0x524F5245) { // 'EROR'"""
+
+IGM7_DECL_ANCHOR = "extern void unloadInGameMenu(void);"
+IGM7_DECL_PATCH = """extern void unloadInGameMenu(void);
+#ifndef TWLSDK
+extern void pmd_menu_poll(u32 keys, volatile int *refresh, vu32 *statusWord);
+#endif"""
+
+IGM7_LOOP_ANCHOR = "\t\t\twhile (REG_VCOUNT != 191) swiDelay(100);"
+IGM7_LOOP_PATCH = """\t\t\t#ifndef TWLSDK
+\t\t\tpmd_menu_poll(sharedAddr[5], &timeTillStatusRefresh, &sharedAddr[6]);
+\t\t\t#endif
+\t\t\twhile (REG_VCOUNT != 191) swiDelay(100);"""
+
+IGM9_DRAW_ANCHOR = "\tprint(1, 0x18 - 3, igmText.ndsBootstrap, FONT_LIGHT_GRAY, false);"
+IGM9_DRAW_PATCH = """\tDC_InvalidateRange(igmText.version, sizeof(igmText.version) + sizeof(igmText.ndsBootstrap));
+\tprint(1, 0x18 - 3, igmText.ndsBootstrap, FONT_LIGHT_GRAY, false);"""
+
+CONF_ANCHOR = """\t\t\tcebin = fopen(pageFilePath.c_str(), found ? "r+" : "wb");
+\t\t\tfseek(cebin, twlPageFileSize - 1, SEEK_SET);
+\t\t\tfputc('\\0', cebin);
+\t\t\tfclose(cebin);"""
+
+CONF_PATCH = CONF_ANCHOR + """
+
+\t\t\t/* PMD_WIFI_OVERLAY_V1: stage TWL WPA2 overlay + phone_ip.txt into unused pagefile 0x5A0000 */
+\t\t\tif (conf->consoleModel > 0 && memcmp(romTid, "C2SP", 4) == 0) {
+\t\t\t\tFILE* wbin = fopen("nitro:/pmd_wifi.bin", "rb");
+\t\t\t\tif (wbin) {
+\t\t\t\t\tu8* wbuf = (u8*)malloc(0x10000);
+\t\t\t\t\tif (wbuf) {
+\t\t\t\t\t\tmemset(wbuf, 0, 0x10000);
+\t\t\t\t\t\tsize_t wlen = fread(wbuf, 1, 0x10000, wbin);
+\t\t\t\t\t\tif (wlen >= 32 && *(u32*)wbuf == 0x57444D50u) {
+\t\t\t\t\t\t\tFILE* ipf = fopen("sd:/3ds/PMD-Sky-Sync/phone_ip.txt", "rb");
+\t\t\t\t\t\t\tif (ipf) {
+\t\t\t\t\t\t\t\tchar ipbuf[32];
+\t\t\t\t\t\t\t\tmemset(ipbuf, 0, sizeof(ipbuf));
+\t\t\t\t\t\t\t\tfread(ipbuf, 1, sizeof(ipbuf) - 1, ipf);
+\t\t\t\t\t\t\t\tfclose(ipf);
+\t\t\t\t\t\t\t\tu8 oct[4] = {0, 0, 0, 0};
+\t\t\t\t\t\t\t\tint idx = 0, digits = 0;
+\t\t\t\t\t\t\t\tunsigned val = 0;
+\t\t\t\t\t\t\t\tbool ok = true;
+\t\t\t\t\t\t\t\tfor (int k = 0; ipbuf[k] != '\\0' && ipbuf[k] != '\\r' && ipbuf[k] != '\\n' && ipbuf[k] != ' '; ++k) {
+\t\t\t\t\t\t\t\t\tchar ch = ipbuf[k];
+\t\t\t\t\t\t\t\t\tif (ch >= '0' && ch <= '9') {
+\t\t\t\t\t\t\t\t\t\tval = val * 10u + (unsigned)(ch - '0');
+\t\t\t\t\t\t\t\t\t\tif (val > 255u) { ok = false; break; }
+\t\t\t\t\t\t\t\t\t\tdigits++;
+\t\t\t\t\t\t\t\t\t} else if (ch == '.' && digits > 0 && idx < 3) {
+\t\t\t\t\t\t\t\t\t\toct[idx++] = (u8)val;
+\t\t\t\t\t\t\t\t\t\tval = 0; digits = 0;
+\t\t\t\t\t\t\t\t\t} else {
+\t\t\t\t\t\t\t\t\t\tok = false; break;
+\t\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t\tif (ok && idx == 3 && digits > 0) {
+\t\t\t\t\t\t\t\t\toct[3] = (u8)val;
+\t\t\t\t\t\t\t\t\twbuf[16] = oct[0]; wbuf[17] = oct[1];
+\t\t\t\t\t\t\t\t\twbuf[18] = oct[2]; wbuf[19] = oct[3];
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tFILE* pf = fopen(pageFilePath.c_str(), "rb+");
+\t\t\t\t\t\t\tif (pf) {
+\t\t\t\t\t\t\t\tfseek(pf, 0x5A0000, SEEK_SET);
+\t\t\t\t\t\t\t\tfwrite(wbuf, 1, 0x10000, pf);
+\t\t\t\t\t\t\t\tfclose(pf);
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t}
+\t\t\t\t\t\tfree(wbuf);
+\t\t\t\t\t}
+\t\t\t\t\tfclose(wbin);
+\t\t\t\t}
+\t\t\t}"""
+
+HOOK9_ANCHOR = "if (addr >= 0x0C000000 && addr < (consoleModel > 0 ? 0x0E000000 : 0x0D000000-cacheBlockSize)) {"
+HOOK9_PATCH = "if (addr >= 0x0C000000 && addr < (consoleModel > 0 ? (strncmp(romTid, \"C2SP\", 4) == 0 ? 0x0DF60000 : 0x0E000000) : 0x0D000000-cacheBlockSize)) { /* PMD_WIFI_OVERLAY_V1 */"
+
+
+def patch_file(path: Path, anchor: str, replacement: str, marker: str, expected_count: int = 1, only_first: bool = False):
+    if not path.is_file():
+        raise RuntimeError(f"Required source missing: {path}")
+    src = path.read_text(encoding="utf-8")
+    if marker in src:
+        return False
+    cnt = src.count(anchor)
+    if cnt != expected_count:
+        raise RuntimeError(f"Expected {expected_count} match(es) for anchor in {path}, found {cnt}")
+    if only_first:
+        src = src.replace(anchor, replacement, 1)
+    else:
+        src = src.replace(anchor, replacement)
+    path.write_text(src, encoding="utf-8")
+    return True
+
+
+def patch_ce7():
+    if not TARGET_CE7.is_file():
+        raise RuntimeError(f"Required ARM7 source missing: {TARGET_CE7}")
+    source = TARGET_CE7.read_text(encoding="utf-8")
     if MARKER in source:
         if (
             source.count(MARKER) != 1
             or source.count("pmd_telemetry_tick();") != 1
-            or DISPLAY not in source or RESTORE not in source
+            or WIFI_MARKER not in source
+            or DISPLAY not in source
+            or RESTORE not in source
         ):
-            raise RuntimeError("Existing telemetry patch malformed")
-
-        print("Telemetry patch already applied.")
-        return
+            raise RuntimeError("Existing telemetry/Wi-Fi patch malformed in cardengine.c")
+        return False
 
     matches = list(HEADER.finditer(source))
-
     if len(matches) != 1:
-        raise RuntimeError(
-            f"Expected one VBlank handler, found {len(matches)}"
-        )
+        raise RuntimeError(f"Expected one VBlank handler, found {len(matches)}")
 
     menu = "void loadInGameMenu(void) {"
-    if any(source.count(anchor) != 1 for anchor in (menu, LOAD, STORE)):
-        raise RuntimeError("Unexpected bootstrap menu layout")
-    source = source.replace(menu, TELEMETRY + menu)
-    source = source.replace(LOAD, "#ifndef TWLSDK\n    u32 menuBytes =\n#endif\n    " + LOAD + DISPLAY)
-    source = source.replace(STORE, RESTORE + "    " + STORE)
+    for anchor in (menu, LOAD, STORE, DRIVE_INIT_HEAD_ANCHOR, DRIVE_INIT_ANCHOR, VBLANK_END_ANCHOR):
+        if source.count(anchor) != 1:
+            raise RuntimeError(f"Unexpected anchor count in cardengine.c: {anchor!r} ({source.count(anchor)})")
+
+    source = source.replace(DRIVE_INIT_HEAD_ANCHOR, DRIVE_INIT_HEAD_PATCH, 1)
+    source = source.replace(menu, TELEMETRY + menu, 1)
+    source = source.replace(LOAD, "#ifndef TWLSDK\n    u32 menuBytes =\n#endif\n    " + LOAD + DISPLAY, 1)
+    source = source.replace(STORE, RESTORE + "    " + STORE, 1)
+    source = source.replace(DRIVE_INIT_ANCHOR, DRIVE_INIT_PATCH, 1)
+    source = source.replace(VBLANK_END_ANCHOR, VBLANK_END_PATCH, 1)
 
     matches = list(HEADER.finditer(source))
     match = matches[0]
-
-    # Insert call at function entry.
-    source = (
-        source[:match.end()]
-        + "\n    pmd_telemetry_tick();"
-        + source[match.end():]
-    )
+    source = source[:match.end()] + "\n    pmd_telemetry_tick();" + source[match.end():]
 
     if "0x02FFFEE0" in source:
-        raise RuntimeError(
-            "Unsafe historical telemetry address detected"
-        )
+        raise RuntimeError("Unsafe historical telemetry address detected")
 
-    TARGET.write_text(source, encoding="utf-8")
+    TARGET_CE7.write_text(source, encoding="utf-8")
+    return True
 
-    print("PMD frame counter installed.")
-    print("C2SP in-game menu counter and guarded dungeon snapshot enabled.")
-    print("No fixed telemetry RAM address used.")
+
+def patch_igm7():
+    if not TARGET_IGM7.is_file():
+        raise RuntimeError(f"Required ARM7 IGM source missing: {TARGET_IGM7}")
+    src = TARGET_IGM7.read_text(encoding="utf-8")
+    if "pmd_menu_poll" in src:
+        return False
+    if src.count(IGM7_DECL_ANCHOR) != 1:
+        raise RuntimeError("Unexpected inGameMenu.c declaration layout")
+    if src.count(IGM7_LOOP_ANCHOR) != 1:
+        raise RuntimeError(f"Expected 1 main-loop VCOUNT wait in ARM7 inGameMenu.c, found {src.count(IGM7_LOOP_ANCHOR)}")
+    src = src.replace(IGM7_DECL_ANCHOR, IGM7_DECL_PATCH, 1)
+    src = src.replace(IGM7_LOOP_ANCHOR, IGM7_LOOP_PATCH, 1)
+    TARGET_IGM7.write_text(src, encoding="utf-8")
+    return True
+
+
+def main():
+    c1 = patch_ce7()
+    c2 = patch_igm7()
+    c3 = patch_file(TARGET_IGM9, IGM9_DRAW_ANCHOR, IGM9_DRAW_PATCH,
+                    "DC_InvalidateRange(igmText.version", expected_count=1)
+    # conf_sd.cpp creates twlPageFileSize in two places (retail NDS/DSi at line 1670, DSiWare at line 1745); patch retail (first)
+    c4 = patch_file(TARGET_CONF, CONF_ANCHOR, CONF_PATCH, WIFI_MARKER, expected_count=2, only_first=True)
+    # hook_arm9.c has 2 occurrences of the cache addr check (main cache + small cache); only patch the main NTR cache loop (first occurrence)
+    c5 = patch_file(TARGET_HOOK9, HOOK9_ANCHOR, HOOK9_PATCH, WIFI_MARKER, expected_count=2, only_first=True)
+
+    if any((c1, c2, c3, c4, c5)):
+        print("PMD frame counter + guarded PMD1/PMD2 snapshot + TWL WPA2 overlay hooks installed.")
+    else:
+        print("All PMD telemetry + TWL WPA2 overlay patches already applied.")
 
 
 if __name__ == "__main__":

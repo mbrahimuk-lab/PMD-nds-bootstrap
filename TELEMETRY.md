@@ -37,11 +37,15 @@ Packets are unauthenticated. Use a trusted local network for testing.
 
 ## Current build status
 
-* `nds-bootstrap-release.nds` (retail menu patch — **Phase 3A**): **hardware-verified `PMD1` on EU C2SP Rev 0 (17 Dec 2026)** — now also includes the guarded 288-byte `pmd_packet_v2()` builder and displays a two-line live readout on `L + Down + Select` (`P<party> H<leaderHP> T<exploredTiles>` above `V<frames> D<dungeon>F<floor>`, both restored cleanly on exit); verified in Unicorn CI for `arm7` and `arm7_alt`; no Wi-Fi transmission inside `cardenginei_arm7` yet.
-* `wifi-test.nds` (standalone DS homebrew): **hardware-verified on 3DS (17 Dec 2026)** — DS WFC association and UDP `49520` `PMD1` packets reach `PMDSkyHelper` on iPhone cleanly.
+* `nds-bootstrap-release.nds` (**Phase 3B — Automatic In-Game TWL WPA2 `PMD2` Live Link**):
+  * Phase 3A real-hardware reads **verified on EU C2SP Rev 0 (17 Dec 2026)** (`P4 H132 T0038 / V0000003872 D001F01` → `P4 H132 T0036 / V0000005181 D001F02` in Beach Cave).
+  * Phase 3B bundles a standalone, zero-IRQ polling TWL Atheros AR6002 (`TMIO1` `0x04004A00`) + WPA2-PSK (3DS NVRAM Slots 4–6, plus DS Slots 1–3) + DHCP + ARP + UDP `49520` overlay (`nitro:/pmd_wifi.bin`, linked at `0x0DF60000..0x0DF7FFFF`, 128 KiB reserved above the 3DS 32 MiB ROM cache).
+  * `cardenginei_arm7` stays lean (~300 bytes of glue, >10 KB BSS-to-SP headroom preserved). Target iPhone IPv4 is loaded automatically at boot from `sd:/3ds/PMD-Sky-Sync/phone_ip.txt` (shared with `sky-sync-3ds.3dsx`).
+  * Automatically connects non-blockingly when you enter a dungeon and streams live 288-byte `PMD2` snapshots every ~1.0 s (60 frames) while `!readOngoing && saveTimer == 0 && !wifiIrq && REG_WIFIIRQ == 0`.
+  * Inside `L + Down + Select`: press **`X`** to toggle the banner between Dungeon Stats (`P4 H132 T0038`) and Live Link status (`W:LIVE  #0042` / `W:SCANNING...` / `W:WPA2 AUTH` / `W:OFF   Y=ON`); while viewing Wi-Fi status, press **`Y`** to toggle Live Link ON/OFF or **`SELECT`** to force reconnect.
+* `wifi-test.nds` (standalone DS homebrew): **hardware-verified on 3DS (17 Dec 2026)** — DS/TWL WFC association and UDP `49520` `PMD1` packets reach `PMDSkyHelper` on iPhone cleanly.
 * `sky-sync-3ds.3dsx` (native 3DS WPA2 homebrew): **hardware-verified on 3DS (17 Dec 2026)** — TCP `49521` LAN sync with `PMDSkyHelper` (Ping, 128 KiB `.sav` backup + Primary/Backup checksum verification + Team Sync, and Saved Wonder Mail S / A-OK code pull).
 * `PMDSkyHelper` (iOS companion): **hardware-verified (17 Dec 2026)** — offline C2SP items/sprites import, Wonder Mail S, SOS/A-OK, Live Link `PMD1` + `PMD2` (real Party HP/Belly HUD + 56×32 explored pixel minimap), and Wireless 3DS Sync verified.
-* **Phase 3B (in-game Wi-Fi TX design):** Because `nds-bootstrap`'s `arm7/source/inGameMenu.c` pauses inside `enterCriticalSection()` (`IME = 0`) and `cardenginei_arm7` uses legacy `libnds 1.8.2` inside a 61 KB ARM7 window, standard interrupt-driven `dswifi9`/Calico cannot run directly inside the menu or VBlank IRQ. Once real-hardware `P<n> H<hp> T<tiles>` reads are confirmed in Phase 3A, Phase 3B will transmit the verified 288-byte `pmd_packet_v2()` snapshot using either an extended TWL RAM (`0x02400000+`) paused-menu burst or a polling-mode ARM7 NTR (`0x04800000`) static-IP UDP frame transmitter outside `myIrqHandlerVBlank` whenever `REG_WIFIIRQ` is idle.
 
 ## Proposed `PMD2` telemetry payload (UDP 49520, 288 bytes)
 

@@ -103,6 +103,11 @@ jobs:
 
           cp patches/apply_c2sp_patch.py upstream/
 
+          export PATH="$DEVKITARM/bin:/opt/devkitpro/tools/bin:$PATH"
+          make -C patches/pmd_wifi
+          test -s patches/pmd_wifi/pmd_wifi.bin
+          cp patches/pmd_wifi/pmd_wifi.bin upstream/retail/nitrofiles/pmd_wifi.bin
+
           cd upstream
 
           python3 apply_c2sp_patch.py
@@ -126,6 +131,9 @@ jobs:
           set -euo pipefail
 
           mkdir -p telemetry-report
+
+          cp patches/pmd_wifi/pmd_wifi.map telemetry-report/pmd_wifi.map || true
+          ls -la patches/pmd_wifi/pmd_wifi.bin > telemetry-report/pmd_wifi.size.txt || true
 
           bash tools/inspect-arm7.sh 2>&1 | tee telemetry-report/report.txt
 
