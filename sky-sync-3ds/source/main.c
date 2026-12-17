@@ -7,8 +7,10 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,7 +18,6 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -168,11 +169,24 @@ static bool is_private_ipv4(const unsigned char ip[4]) {
     return false;
 }
 
+static bool wait_socket(int fd, short events, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, timeout_ms);
+    if (r <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return false;
+    return (pfd.revents & events) != 0;
+}
+
 static bool send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
+        if (!wait_socket(fd, POLLOUT, 5000)) return false;
         ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return false;
         sent += (size_t)n;
     }
@@ -183,7 +197,9 @@ static bool recv_all(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     while (got < len) {
+        if (!wait_socket(fd, POLLIN, 5000)) return false;
         ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return false;
         got += (size_t)n;
     }
@@ -203,11 +219,8 @@ static int connect_phone(void) {
         return -1;
     }
 
-    struct timeval tv;
-    tv.tv_sec = 6;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -215,11 +228,28 @@ static int connect_phone(void) {
     addr.sin_port = htons(SYNC_PORT);
     memcpy(&addr.sin_addr.s_addr, g_phone_ip, 4);
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        log_bottom("ERR: Cannot reach iPhone :49521");
-        log_bottom("Open Tools -> Wireless 3DS Sync!");
-        return -1;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+            close(fd);
+            log_bottom("ERR: Cannot reach iPhone :49521");
+            log_bottom("Open Tools -> 3DS Sync -> Start!");
+            return -1;
+        }
+        if (!wait_socket(fd, POLLOUT, 5000)) {
+            close(fd);
+            log_bottom("ERR: Timed out reaching :49521");
+            log_bottom("Open Tools -> 3DS Sync -> Start!");
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+            close(fd);
+            log_bottom("ERR: Connection refused :49521");
+            log_bottom("Open Tools -> 3DS Sync -> Start!");
+            return -1;
+        }
     }
     return fd;
 }
@@ -490,7 +520,7 @@ int main(int argc, char **argv) {
     find_sky_sav();
 
     struct in_addr local_addr;
-    local_addr.s_addr = soc_ready ? (in_addr_t)gethostid() : 0;
+    local_addr.s_addr = soc_ready ? (uint32_t)gethostid() : 0;
     char local_ip[32];
     if (soc_ready && local_addr.s_addr != 0) {
         snprintf(local_ip, sizeof(local_ip), "%s", inet_ntoa(local_addr));
