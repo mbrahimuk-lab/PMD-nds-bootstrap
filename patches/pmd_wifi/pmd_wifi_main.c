@@ -144,8 +144,17 @@ static uint32_t  s_state_ticks;
 static uint32_t  s_wait_ticks;
 static uint32_t  s_tx_count;
 static uint32_t  s_last_tx_frame;
-static int16_t   s_last_log_idx;
 static uint32_t  s_dhcp_xid;
+
+/* Per-floor monotonic message log FIFO (prevents stale ring-buffer bleed on stairs) */
+static uint8_t   s_log_dungeon = 0xFFu;
+static uint8_t   s_log_floor   = 0xFFu;
+static int16_t   s_log_last_idx = -1;
+static uint8_t   s_log_last_sig[16];
+static uint16_t  s_log_seq = 0u;
+static uint8_t   s_log_fifo_cnt = 0u;
+static uint8_t   s_log_fifo[4][96];
+static uint8_t   s_log_fifo_grp[4];
 static uint16_t  s_ip_id;
 
 /* WFC slots & scan state */
@@ -199,36 +208,190 @@ static uint8_t   s_retry_ctr;
 /* Aligned static packet buffers in BSS (zero IRQ stack usage!) */
 static uint8_t   s_nv_buf[512]   __attribute__((aligned(4)));
 static uint8_t   s_rx_buf[2048]  __attribute__((aligned(4)));
-static uint8_t   s_tx_buf[1024]  __attribute__((aligned(4)));
+static uint8_t   s_tx_buf[1280]  __attribute__((aligned(4)));
 static uint8_t   s_eapol_tx[384] __attribute__((aligned(4)));
 static uint8_t   s_pkt288[288]   __attribute__((aligned(4)));
-static uint8_t   s_pkt3[752]     __attribute__((aligned(4)));
+static uint8_t   s_pkt4[944]     __attribute__((aligned(4)));
 
 /* =========================================================================
- * PMD3 Enricher (752 bytes): extends verified 288-byte PMD2 with live
- * weather, wind turns, up to 32 map blips (allies/enemies/items/traps),
- * and the 4 newest in-game dungeon message log lines (EU C2SP verified).
+ * PMD4 Enricher (944 bytes): extends verified 288-byte PMD2 with live
+ * weather, wind turns, full-floor X-Ray blips (up to 64 with visibility,
+ * rare/shop flags, and exact species/item/trap IDs), Secret Stairs /
+ * Kecleon Shop / Monster House markers, and per-floor deduplicated
+ * in-game message log (EU C2SP verified against pmdsky-debug).
  * ========================================================================= */
-static int16_t peek_log_idx(void) {
-    const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
-    const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
-    if (*working != 0x021BA674u || *master != 0x021BA674u) return -1;
-    uint32_t ab = *(const volatile uint32_t *)0x023543E8u; /* MESSAGE_LOG_INFO + 0x4 */
-    if (ab < 0x02000000u || ab > 0x023FE000u || (ab & 3u) != 0u) return -1;
-    int16_t idx = *(const volatile int16_t *)(ab + 0xC8Cu);
-    if (idx < 0 || idx >= 10) return -1;
-    return idx;
+static bool is_rare_item_id(uint16_t id) {
+    switch (id) {
+        case 16u:  /* Mobile Scarf */
+        case 24u:  /* X-Ray Specs */
+        case 30u:  /* Tight Belt */
+        case 53u:  /* Friend Bow */
+        case 57u:  /* Golden Mask */
+        case 58u:  /* Amber Tear */
+        case 66u:  /* Miracle Chest */
+        case 67u:  /* Wonder Chest */
+        case 71u:  /* Sitrus Berry */
+        case 73u:  /* Reviver Seed */
+        case 75u:  /* Doom Seed */
+        case 77u:  /* Life Seed */
+        case 88u:  /* Ginseng */
+        case 89u:  /* Joy Seed */
+        case 93u:  /* Golden Seed */
+        case 95u:  /* Pure Seed */
+        case 96u:  /* Violent Seed */
+        case 100u: /* Protein */
+        case 101u: /* Calcium */
+        case 102u: /* Iron */
+        case 103u: /* Nectar */
+        case 108u: /* Zinc */
+        case 173u: /* Mystery Part */
+        case 174u: /* Secret Slab */
+        case 180u: /* Sky Gift */
+        case 182u: /* Key */
+        case 186u: /* Lost Loot */
+        case 362u: /* Link Box */
+            return true;
+        default:
+            break;
+    }
+    if (id >= 119u && id <= 136u) return true; /* Gummis + Wonder Gummi */
+    if (id >= 146u && id <= 165u) return true; /* Evolution items */
+    if (id >= 188u && id <= 254u) return true; /* TMs (excluding Used TM 187) */
+    if (id >= 364u && id <= 399u) return true; /* Treasure Boxes */
+    if (id >= 444u && id <= 1399u) return true; /* Exclusive items */
+    return false;
 }
 
-static uint16_t build_pmd3_from_v2(void) {
+static bool sig_differs(const uint8_t a[16], const volatile uint8_t *src) {
+    for (uint32_t i = 0; i < 16u; ++i) {
+        uint8_t b = src[i];
+        if (a[i] != b) return true;
+        if (b == 0u) break;
+    }
+    return false;
+}
+
+static void capture_sig(uint8_t dst[16], const volatile uint8_t *src) {
+    uint32_t i = 0u;
+    for (; i < 16u; ++i) {
+        uint8_t b = src[i];
+        dst[i] = b;
+        if (b == 0u) { i++; break; }
+    }
+    for (; i < 16u; ++i) dst[i] = 0u;
+}
+
+static bool peek_log_changed(void) {
+    if (s_log_dungeon == 0xFFu) return false;
+    const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
+    const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
+    if (*working != 0x021BA674u || *master != 0x021BA674u) return false;
+    uint32_t ab = *(const volatile uint32_t *)0x023543E8u; /* MESSAGE_LOG_INFO + 0x4 */
+    if (ab < 0x02000000u || ab > 0x023FE000u || (ab & 3u) != 0u) return false;
+    int16_t cur = *(const volatile int16_t *)(ab + 0xC8Cu);
+    if (cur < 0 || cur >= 10) return false;
+    if (cur != s_log_last_idx) return true;
+    const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)cur * 320u);
+    return (src[0] != 0u) && sig_differs(s_log_last_sig, src);
+}
+
+static void push_log_slot(uint32_t ab, int slot) {
+    const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)slot * 320u);
+    if (src[0] == 0u) return;
+    uint8_t idx = s_log_fifo_cnt;
+    if (idx >= 4u) {
+        for (uint32_t j = 0; j < 3u; ++j) {
+            pw_memcpy(s_log_fifo[j], s_log_fifo[j + 1u], 96u);
+            s_log_fifo_grp[j] = s_log_fifo_grp[j + 1u];
+        }
+        idx = 3u;
+    } else {
+        s_log_fifo_cnt++;
+    }
+    uint8_t *dst = s_log_fifo[idx];
+    uint32_t n = 0u;
+    while (n < 95u) {
+        uint8_t ch = src[n];
+        if (ch == 0u) break;
+        dst[n++] = ch;
+    }
+    dst[n] = 0u;
+    s_log_fifo_grp[idx] = (*(const volatile uint8_t *)(ab + 0xC80u + (uint32_t)slot) != 0u) ? 1u : 0u;
+    s_log_seq++;
+}
+
+static void sync_message_log(uint8_t dungeon, uint8_t floor) {
+    uint32_t ab = *(const volatile uint32_t *)0x023543E8u;
+    int16_t cur = -1;
+    if (ab >= 0x02000000u && ab <= 0x023FE000u && (ab & 3u) == 0u) {
+        int16_t raw = *(const volatile int16_t *)(ab + 0xC8Cu);
+        if (raw >= 0 && raw < 10) cur = raw;
+    }
+
+    if (dungeon != s_log_dungeon || floor != s_log_floor) {
+        /* Floor changed: clear FIFO and snapshot current ring cursor so stale
+           messages from the previous floor never bleed onto the new floor. */
+        s_log_dungeon = dungeon;
+        s_log_floor = floor;
+        s_log_fifo_cnt = 0u;
+        s_log_last_idx = cur;
+        if (cur >= 0) {
+            capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
+        } else {
+            pw_memset(s_log_last_sig, 0, sizeof(s_log_last_sig));
+        }
+        return;
+    }
+
+    if (cur < 0) return;
+
+    if (s_log_last_idx < 0) {
+        s_log_last_idx = cur;
+        capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
+        return;
+    }
+
+    if (cur != s_log_last_idx) {
+        int delta = (cur - s_log_last_idx + 10) % 10;
+        int start = (s_log_last_idx + 1) % 10;
+        if (delta > 4) {
+            start = (cur + 7) % 10;
+            delta = 4;
+        }
+        for (int k = 0; k < delta; ++k) {
+            push_log_slot(ab, (start + k) % 10);
+        }
+        s_log_last_idx = cur;
+        capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
+    } else {
+        const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)cur * 320u);
+        if (src[0] != 0u && sig_differs(s_log_last_sig, src)) {
+            push_log_slot(ab, cur);
+            capture_sig(s_log_last_sig, src);
+        }
+    }
+}
+
+static void emit_pmd4_blip(uint8_t *blip_cnt, uint8_t kind, uint8_t x, uint8_t y,
+                           uint8_t flags, uint16_t detail_id) {
+    uint8_t idx = *blip_cnt;
+    if (idx >= 64u) return;
+    uint8_t *dst = s_pkt4 + 304u + (uint32_t)idx * 4u;
+    dst[0] = (uint8_t)(((kind & 3u) << 6) | (x & 0x3Fu));
+    dst[1] = (uint8_t)(((flags & 7u) << 5) | (y & 0x1Fu));
+    wr_le16(dst + 2, detail_id);
+    *blip_cnt = (uint8_t)(idx + 1u);
+}
+
+static uint16_t build_pmd4_from_v2(void) {
     const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
     const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
     const uint32_t base = 0x021BA674u;
     if (*working != base || *master != base) return 288u;
 
-    pw_memset(s_pkt3, 0, sizeof(s_pkt3));
-    pw_memcpy(s_pkt3, s_pkt288, 288u);
-    s_pkt3[3] = '3'; /* 'PMD3' */
+    pw_memset(s_pkt4, 0, sizeof(s_pkt4));
+    pw_memcpy(s_pkt4, s_pkt288, 288u);
+    s_pkt4[3] = '4'; /* 'PMD4' */
 
     uint8_t weather = *(const volatile uint8_t *)(base + 0xCD38u);
     if (weather > 8u) weather = 0u;
@@ -236,10 +399,9 @@ static uint16_t build_pmd3_from_v2(void) {
     if (wind < 0) wind = 0;
 
     uint8_t blip_cnt = 0u;
-    uint8_t ally_cnt = 0u, enemy_cnt = 0u, item_cnt = 0u, trap_cnt = 0u;
 
-    /* 1. Active monsters (entities[0..19] match monsters[0..19]) */
-    for (uint32_t m = 0; m < 20u && blip_cnt < 32u; ++m) {
+    /* 1. Active monsters (entities[0..19], type == 1) — full floor for X-Ray */
+    for (uint32_t m = 0; m < 20u && blip_cnt < 64u; ++m) {
         uint32_t eaddr = base + 0x12DCCu + m * 0xB8u;
         uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
         if (etype != 1u) continue;
@@ -247,105 +409,141 @@ static uint16_t build_pmd3_from_v2(void) {
         int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
         if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
 
-        uint32_t maddr = base + 0x7F4u + m * 0x240u;
-        uint8_t not_team  = *(const volatile uint8_t *)(maddr + 0x006u);
-        uint8_t is_leader = *(const volatile uint8_t *)(maddr + 0x007u);
-        if (not_team == 0u) {
-            if (is_leader) continue; /* Leader already sent in header [12..13] */
-            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((0u << 6) | (uint8_t)ex);
-            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
-            blip_cnt++; ally_cnt++;
+        uint32_t maddr = *(const volatile uint32_t *)(eaddr + 0x0B4u);
+        if (maddr < base + 0x7F4u || maddr > base + 0x34F4u) {
+            maddr = base + 0x7F4u + m * 0x240u;
+        }
+        uint16_t species_id = *(const volatile uint16_t *)(maddr + 0x002u);
+        uint8_t not_team    = *(const volatile uint8_t *)(maddr + 0x006u);
+        uint8_t is_leader   = *(const volatile uint8_t *)(maddr + 0x007u);
+        uint8_t is_npc_ally = *(const volatile uint8_t *)(maddr + 0x008u);
+        uint8_t shopkeeper  = *(const volatile uint8_t *)(maddr + 0x009u);
+
+        if (not_team == 0u || is_npc_ally != 0u) {
+            if (not_team == 0u && is_leader != 0u) continue; /* Leader in header [12..13] */
+            emit_pmd4_blip(&blip_cnt, 0u, (uint8_t)ex, (uint8_t)ey, 1u, species_id);
         } else {
             uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
             uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
-            if ((vis & 3u) != 0u) {
-                s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((1u << 6) | (uint8_t)ex);
-                s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
-                blip_cnt++; enemy_cnt++;
+            uint8_t bflags = ((vis & 3u) != 0u) ? 1u : 0u;
+            if (shopkeeper != 0u || species_id == 383u || species_id == 384u) {
+                bflags |= 2u; /* Rare / Kecleon highlight */
             }
+            emit_pmd4_blip(&blip_cnt, 1u, (uint8_t)ex, (uint8_t)ey, bflags, species_id);
         }
     }
 
-    /* 2. Ground items (entities[20..83], type == 3) */
-    for (uint32_t i = 20u; i < 84u && blip_cnt < 32u; ++i) {
-        uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
-        uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
-        if (etype != 3u) continue;
-        int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
-        int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
-        if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
-        uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
-        uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
-        if ((vis & 3u) != 0u) {
-            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((2u << 6) | (uint8_t)ex);
-            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
-            blip_cnt++; item_cnt++;
+    /* 2. Ground items (entities[20..83], type == 3): rare/shop items first, then regular */
+    for (int pass = 0; pass < 2 && blip_cnt < 64u; ++pass) {
+        for (uint32_t i = 20u; i < 84u && blip_cnt < 64u; ++i) {
+            uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
+            uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
+            if (etype != 3u) continue;
+            int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
+            int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
+            if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
+
+            uint16_t item_id = 0u;
+            uint8_t item_flags = 0u;
+            uint32_t iaddr = *(const volatile uint32_t *)(eaddr + 0x0B4u);
+            if (iaddr >= base + 0x3E40u && iaddr <= base + 0x3FBCu) {
+                item_flags = *(const volatile uint8_t *)(iaddr + 0x000u);
+                item_id    = *(const volatile uint16_t *)(iaddr + 0x004u);
+            }
+            bool is_shop = (item_flags & 0x02u) != 0u;
+            bool is_rare = is_rare_item_id(item_id);
+            bool priority = is_rare || is_shop;
+            if ((pass == 0) != priority) continue;
+
+            uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
+            uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
+            uint8_t bflags = ((vis & 3u) != 0u) ? 1u : 0u;
+            if (is_rare) bflags |= 2u;
+            if (is_shop) bflags |= 4u;
+            emit_pmd4_blip(&blip_cnt, 2u, (uint8_t)ex, (uint8_t)ey, bflags, item_id);
         }
     }
 
-    /* 3. Revealed traps (entities[84..147], type == 2, is_visible != 0) */
-    for (uint32_t i = 84u; i < 148u && blip_cnt < 32u; ++i) {
-        uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
-        uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
-        if (etype != 2u) continue;
-        uint8_t tvis = *(const volatile uint8_t *)(eaddr + 0x020u);
-        if (tvis == 0u) continue;
-        int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
-        int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
-        if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
-        uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
-        uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
-        if ((vis & 3u) != 0u) {
-            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((3u << 6) | (uint8_t)ex);
-            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
-            blip_cnt++; trap_cnt++;
+    /* 3. Traps (entities[84..147], type == 2): revealed first, then hidden for X-Ray */
+    for (int pass = 0; pass < 2 && blip_cnt < 64u; ++pass) {
+        for (uint32_t i = 84u; i < 148u && blip_cnt < 64u; ++i) {
+            uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
+            uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
+            if (etype != 2u) continue;
+            int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
+            int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
+            if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
+
+            uint8_t tvis = *(const volatile uint8_t *)(eaddr + 0x020u);
+            uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
+            uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
+            bool shown_normal = (tvis != 0u) && ((vis & 3u) != 0u);
+            if ((pass == 0) != shown_normal) continue;
+
+            uint16_t trap_id = 0u;
+            uint32_t traddr = *(const volatile uint32_t *)(eaddr + 0x0B4u);
+            if (traddr >= base + 0x3FC4u && traddr <= base + 0x40C0u) {
+                trap_id = *(const volatile uint8_t *)(traddr + 0x000u);
+            }
+            emit_pmd4_blip(&blip_cnt, 3u, (uint8_t)ex, (uint8_t)ey, shown_normal ? 1u : 0u, trap_id);
         }
     }
 
-    /* 4. Live in-game message log from MESSAGE_LOG_INFO->alert_box_info */
-    uint8_t log_count = 0u;
+    /* 4. Floor specials from dungeon_generation_info (base + 0x40C4) */
+    uint8_t flags_ext = 0u;
+    if (*(const volatile uint8_t *)(base + 0x40C4u + 0x02u) != 0u) flags_ext |= 0x01u; /* Kecleon shop */
+    if (*(const volatile uint8_t *)(base + 0x40C4u + 0x05u) != 0xFFu) flags_ext |= 0x02u; /* Monster House */
+
+    uint32_t hs_type = *(const volatile uint32_t *)(base + 0x40C4u + 0x08u);
+    if (hs_type > 2u) hs_type = 0u;
+    int16_t hs_x = *(const volatile int16_t *)(base + 0x40C4u + 0x8C24u);
+    int16_t hs_y = *(const volatile int16_t *)(base + 0x40C4u + 0x8C26u);
+    uint8_t hs_vis = 0u;
+    uint32_t hs_ent = base + 0x12DCCu + 148u * 0xB8u;
+    if (*(const volatile uint32_t *)(hs_ent + 0x000u) == 5u) {
+        hs_vis = (*(const volatile uint8_t *)(hs_ent + 0x020u) != 0u) ? 1u : 0u;
+        if (hs_x < 0 || hs_y < 0) {
+            hs_x = *(const volatile int16_t *)(hs_ent + 0x004u);
+            hs_y = *(const volatile int16_t *)(hs_ent + 0x006u);
+        }
+    }
+    uint8_t out_hs_x = 0xFFu, out_hs_y = 0xFFu;
+    if (hs_type != 0u && hs_x >= 0 && hs_x < 56 && hs_y >= 0 && hs_y < 32) {
+        out_hs_x = (uint8_t)hs_x;
+        out_hs_y = (uint8_t)hs_y;
+        flags_ext |= (uint8_t)((hs_type & 3u) << 2);
+        if (hs_vis) flags_ext |= 0x10u;
+    }
+
+    int16_t ts_x = *(const volatile int16_t *)(base + 0x40C4u + 0x8C20u);
+    int16_t ts_y = *(const volatile int16_t *)(base + 0x40C4u + 0x8C22u);
+    uint8_t out_ts_x = (ts_x >= 0 && ts_x < 56 && ts_y >= 0 && ts_y < 32) ? (uint8_t)ts_x : 0xFFu;
+    uint8_t out_ts_y = (out_ts_x != 0xFFu) ? (uint8_t)ts_y : 0xFFu;
+
+    /* 5. Per-floor deduplicated live in-game message log */
+    sync_message_log(s_pkt288[8], s_pkt288[9]);
+
     uint8_t log_group_mask = 0u;
-    uint16_t log_idx_out = 0xFFFFu;
-    uint32_t ab = *(const volatile uint32_t *)0x023543E8u;
-    if (ab >= 0x02000000u && ab <= 0x023FE000u && (ab & 3u) == 0u) {
-        int16_t cur = *(const volatile int16_t *)(ab + 0xC8Cu);
-        if (cur >= 0 && cur < 10) {
-            log_idx_out = (uint16_t)cur;
-            /* Copy 4 most recent messages oldest -> newest */
-            for (int k = 0; k < 4; ++k) {
-                int slot = (cur + 7 + k) % 10;
-                const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)slot * 320u);
-                if (src[0] == 0u) continue;
-                uint8_t *dst = s_pkt3 + 368u + (uint32_t)log_count * 96u;
-                uint32_t n = 0u;
-                while (n < 95u) {
-                    uint8_t ch = src[n];
-                    if (ch == 0u) break;
-                    dst[n++] = ch;
-                }
-                dst[n] = 0u;
-                if (*(const volatile uint8_t *)(ab + 0xC80u + (uint32_t)slot) != 0u) {
-                    log_group_mask |= (uint8_t)(1u << log_count);
-                }
-                log_count++;
-            }
-        }
+    for (uint8_t k = 0; k < s_log_fifo_cnt && k < 4u; ++k) {
+        pw_memcpy(s_pkt4 + 560u + (uint32_t)k * 96u, s_log_fifo[k], 96u);
+        if (s_log_fifo_grp[k]) log_group_mask |= (uint8_t)(1u << k);
     }
 
     if (*working != base || *master != base) return 288u;
 
-    /* Extra PMD3 HUD header at [288..303] */
-    s_pkt3[288] = weather;
-    s_pkt3[289] = blip_cnt;
-    s_pkt3[290] = ally_cnt;
-    s_pkt3[291] = enemy_cnt;
-    s_pkt3[292] = item_cnt;
-    s_pkt3[293] = trap_cnt;
-    s_pkt3[294] = log_count;
-    s_pkt3[295] = log_group_mask;
-    wr_le16(s_pkt3 + 296, log_idx_out);
-    wr_le16(s_pkt3 + 298, (uint16_t)wind);
-    return 752u;
+    /* Extra PMD4 HUD header at [288..303] */
+    s_pkt4[288] = weather;
+    s_pkt4[289] = blip_cnt;
+    s_pkt4[290] = flags_ext;
+    s_pkt4[291] = out_hs_x;
+    s_pkt4[292] = out_hs_y;
+    s_pkt4[293] = out_ts_x;
+    s_pkt4[294] = s_log_fifo_cnt;
+    s_pkt4[295] = log_group_mask;
+    wr_le16(s_pkt4 + 296, s_log_seq);
+    wr_le16(s_pkt4 + 298, (uint16_t)wind);
+    s_pkt4[300] = out_ts_y;
+    return 944u;
 }
 
 /* =========================================================================
@@ -636,7 +834,8 @@ static bool send_udp(const uint8_t dst_mac[6], const uint8_t src_ip[4], const ui
     uint16_t ip_len  = (uint16_t)(20u + udp_len);
     uint16_t htc_payload = (uint16_t)(2u + 14u + 8u + ip_len);
     uint16_t total       = (uint16_t)(6u + htc_payload);
-    if (total > sizeof(s_tx_buf)) return false;
+    size_t padded = (total + SDIO_BLOCK_SZ - 1u) & ~(SDIO_BLOCK_SZ - 1u);
+    if (padded > sizeof(s_tx_buf)) return false;
 
     uint16_t need = bytes_to_credits(total);
     if (s_credit_avail < need) return false;
@@ -674,7 +873,6 @@ static bool send_udp(const uint8_t dst_mac[6], const uint8_t src_ip[4], const ui
     wr_be16(udp + 6, 0u); /* IPv4 UDP checksum 0 = optional per RFC 768 */
     pw_memcpy(udp + 8, payload, payload_len);
 
-    size_t padded = (total + SDIO_BLOCK_SZ - 1u) & ~(SDIO_BLOCK_SZ - 1u);
     if (padded > total) pw_memset(s_tx_buf + total, 0, padded - total);
     return ar6k_dev_send(s_tx_buf, total);
 }
@@ -1829,14 +2027,8 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
             }
             if (s_st != ST_LIVE) return;
 
-            /* Automatic 2.0 Hz live PMD3 streaming + instant push on new dungeon log message! */
-            bool log_changed = false;
-            if ((frame & 7u) == 0u) {
-                int16_t li = peek_log_idx();
-                if (li >= 0 && li != s_last_log_idx) {
-                    log_changed = true;
-                }
-            }
+            /* Automatic 2.0 Hz live PMD4 streaming + instant push on new dungeon log message! */
+            bool log_changed = ((frame & 7u) == 0u) && peek_log_changed();
             uint32_t since_tx = (s_last_tx_frame == 0u) ? 60u : (frame - s_last_tx_frame);
             bool due = (s_last_tx_frame == 0u) || (since_tx >= 30u) || (log_changed && since_tx >= 12u);
             if (pkt_fn && due) {
@@ -1844,17 +2036,19 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
                     uint8_t pip[4];
                     read_phone_ip(pip);
                     uint16_t port = g_pmd_wifi_hdr.phone_port ? g_pmd_wifi_hdr.phone_port : PMD_WIFI_PORT;
-                    uint16_t sz = build_pmd3_from_v2();
-                    const uint8_t *payload = (sz == 752u) ? s_pkt3 : s_pkt288;
+                    uint16_t sz = build_pmd4_from_v2();
+                    const uint8_t *payload = (sz == 944u) ? s_pkt4 : s_pkt288;
                     if (send_udp(s_dst_mac, s_my_ip, pip,
                                  PMD_WIFI_PORT, port, payload, sz)) {
                         s_tx_count++;
                         s_last_tx_frame = frame;
-                        int16_t li = peek_log_idx();
-                        if (li >= 0) s_last_log_idx = li;
                     }
                 } else {
                     /* Outside dungeon or waiting for credit: check again in 20 frames */
+                    if (*(const volatile uint32_t *)0x02354138u != 0x021BA674u) {
+                        s_log_dungeon = 0xFFu;
+                        s_log_floor = 0xFFu;
+                    }
                     s_last_tx_frame = frame - 10u;
                 }
             }

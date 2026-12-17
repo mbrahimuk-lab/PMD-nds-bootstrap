@@ -76,16 +76,38 @@ Backward-compatible alongside 10-byte `PMD1` on UDP `49520` (little-endian, unau
 * `base + 0x748` / `0x749`: `dungeon_id`, `floor`
 * `base + 0x784`: `wind_turns` (`s16`)
 * `base + 0x7F4` (`monsters[20]`, stride `0x240`): `id` (`+0x2`), `is_not_team_member` (`+0x6`), `is_team_leader` (`+0x7`), `level` (`+0xA`), `hp` (`+0x10`), `max_hp_stat` (`+0x12`), `max_hp_boost` (`+0x16`), `belly` (`+0x146`), `max_belly` (`+0x14A`)
-* `base + 0x40E0` (`gen_info.tiles[32][56]`, stride `0x14`): `terrain_flags` (`+0x0`), `visibility_flags` (`+0x2`)
-* `base + 0xCCE4` (`gen_info.stairs_pos`): `x` (`+0x0`, `s16`), `y` (`+0x2`, `s16`)
+* `base + 0x3E40` (`items[64]`, stride `0x6`): `flags` (`+0x0`: bit 1 `f_in_shop`), `id` (`+0x4`, `u16`)
+* `base + 0x3FC4` (`traps[64]`, stride `0x4`): `id` (`+0x0`, `u8`)
+* `base + 0x40C4` (`gen_info`): `kecleon_shop_spawned` (`+0x2`), `monster_house_room` (`+0x5`, `0xFF` = none), `hidden_stairs_type` (`+0x8`: `0`=none, `1`=Secret Bazaar, `2`=Secret Room), `tiles[32][56]` (`+0x1C` = `base + 0x40E0`, stride `0x14`), `stairs_pos` (`+0x8C20` = `base + 0xCCE4`), `hidden_stairs_pos` (`+0x8C24` = `base + 0xCCE8`)
 * `base + 0xCD38`: `weather` (`u8`, `0..7`)
-* `base + 0x12DCC` (`entity_table.entities[0..147]`, stride `0xB8`): `type` (`+0x0`: `1`=monster, `2`=trap, `3`=item), `pos.x` (`+0x4`), `pos.y` (`+0x6`), `is_visible` (`+0x20`)
+* `base + 0x12DCC` (`entity_table.entities[0..148]`, stride `0xB8`): `type` (`+0x0`: `1`=monster, `2`=trap, `3`=item, `5`=hidden stairs at index `148`), `pos.x` (`+0x4`), `pos.y` (`+0x6`), `is_visible` (`+0x20`), `info` ptr (`+0xB4`)
 * `0x023543E8` (`MESSAGE_LOG_INFO + 0x4`): pointer to `struct alert_box_info` (`alert_box_messages[10][320]` at `+0x0`, `message_starts_group[10]` at `+0xC80`, `alert_box_current_idx` at `+0xC8C`)
 
-## `PMD3` extended live telemetry payload (UDP 49520, 752 bytes)
+## `PMD3` extended live telemetry payload (UDP 49520, 752 bytes — legacy)
 
-Superset of 288-byte `PMD2` (`bytes[0..287]` identical except magic `PMD3`), sent at 2 Hz + immediate push on new dungeon log message:
+Superset of 288-byte `PMD2` (`bytes[0..287]` identical except magic `PMD3`):
 
 * `288..303` (16 B HUD header): `weather` (u8), `blipCount` (u8, `0..32`), `allyCount` (u8), `enemyCount` (u8), `itemCount` (u8), `trapCount` (u8), `logCount` (u8, `0..4`), `logGroupMask` (u8), `logRingIdx` (u16 LE), `windTurns` (u16 LE), `reserved` (4 B).
 * `304..367` (64 B): up to 32 live minimap blips (`2 B` each: byte 0 = `(kind << 6) | x` where `0=ally, 1=enemy, 2=item, 3=trap`, byte 1 = `y`).
 * `368..751` (384 B): 4 newest dungeon log entries (`4 × 96 B` NUL-terminated CP1252 strings with PMD `[CS:X]`/`[CR]` color tags preserved).
+
+## `PMD4` X-Ray & deduplicated log telemetry payload (UDP 49520, 944 bytes)
+
+Current default payload sent by `pmd_wifi.bin` at 2 Hz + instant push on new dungeon log messages:
+
+* `0..287`: identical to `PMD2` except magic `PMD4` at `0..3`.
+* `288..303` (16 B HUD header):
+  * `288`: `weather` (`u8`, `0..7`)
+  * `289`: `blipCount` (`u8`, `0..64`)
+  * `290`: `flagsExt` (`bit 0` = Kecleon Shop on floor, `bit 1` = Monster House on floor, `bits 2..3` = `hiddenStairsType` `1`=Secret Bazaar / `2`=Secret Room, `bit 4` = hidden stairs revealed)
+  * `291..292`: `hiddenStairsX`, `hiddenStairsY` (`0xFF` if none)
+  * `293`, `300`: `trueStairsX`, `trueStairsY` (`0xFF` if none — lets iPhone X-Ray Specs reveal unvisited stairs while normal mode obeys `flags & 0x04`)
+  * `294`: `logCount` (`0..4`, strictly per-floor deduplicated FIFO — never replays previous-floor ring slots on stairs)
+  * `295`: `logGroupMask` (bits `0..3`)
+  * `296..297`: `logSeq` (`u16 LE` monotonic message sequence counter)
+  * `298..299`: `windTurns` (`u16 LE`)
+* `304..559` (256 B): up to 64 full-floor blips (`4 B` each):
+  * `+0`: `(kind << 6) | (x & 0x3F)` (`0=ally, 1=enemy, 2=item, 3=trap`)
+  * `+1`: `(bFlags << 5) | (y & 0x1F)` (`bit 5` = visible on explored tile, `bit 6` = rare/valuable highlight, `bit 7` = Kecleon shop item)
+  * `+2..3`: `detailID` (`u16 LE`: `item_id` for items, `species_id` for monsters, `trap_id` for traps)
+* `560..943` (384 B): 4 newest per-floor log entries (`4 × 96 B` NUL-terminated CP1252 strings).
