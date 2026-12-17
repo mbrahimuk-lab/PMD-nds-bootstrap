@@ -37,6 +37,39 @@ Packets are unauthenticated. Use a trusted local network for testing.
 
 ## Current build status
 
-* `nds-bootstrap-release.nds` (retail menu patch): samples `V`, `D`, and `F` on menu entry only; no Wi-Fi transmission.
-* `wifi-test.nds` (standalone homebrew): tests DS WFC association and UDP `49520` `PMD1` packets with simulated floor values.
-* Direct 3DS-to-iPhone live sync without a PC remains deferred pending baseline hardware verification and ARM7/ARM9 IPC/memory/scheduling design.
+* `nds-bootstrap-release.nds` (retail menu patch): **hardware-verified on EU C2SP Rev 0 (17 Dec 2026)** — samples `V`, `D`, and `F` cleanly on `L + Down + Select` menu entry and updates across floor transitions; no Wi-Fi transmission yet.
+* `wifi-test.nds` (standalone homebrew): **hardware-verified on 3DS (17 Dec 2026)** — DS WFC association and UDP `49520` `PMD1` packets reach `PMDSkyHelper` on iPhone cleanly.
+* `PMDSkyHelper` (iOS companion): **hardware-verified (17 Dec 2026)** — offline C2SP items/sprites import, Wonder Mail S, SOS/A-OK, and Live Link UDP `49520` verified.
+* Next phase: `PMD2` extended telemetry (live party + 56×32 explored minimap) and direct 3DS-to-iPhone transmission using extended TWL RAM / paused menu burst before continuous ARM7 TX.
+
+## Proposed `PMD2` telemetry payload (UDP 49520, 288 bytes)
+
+Backward-compatible alongside 10-byte `PMD1` on UDP `49520` (little-endian, unauthenticated, trusted LAN only):
+
+* **Header (`0..15`, 16 bytes):**
+  * `0..3`: ASCII `PMD2`
+  * `4..7`: `uint32` VBlank frame count
+  * `8`: `uint8` dungeon ID (`1..212`, excluding invalid IDs)
+  * `9`: `uint8` floor (`1..99`)
+  * `10`: `uint8` flags (`bit 0` = hasParty, `bit 1` = hasMinimap, `bit 2` = stairsVisible)
+  * `11`: `uint8` partyCount (`0..4`)
+  * `12..13`: `uint8` player `x` (`0..55`), `y` (`0..31`), or `0xFF` if unknown
+  * `14..15`: `uint8` stairs `x` (`0..55`), `y` (`0..31`), or `0xFF` if unknown/hidden
+* **Party block (`16..63`, 4 × 12 bytes):**
+  * `+0..1`: `uint16` raw C2SP species ID (`0` = empty slot)
+  * `+2`: `uint8` level (`0..100`)
+  * `+3`: `uint8` memberFlags (`bit 0` = isLeader, `bit 1` = isFainted)
+  * `+4..5`: `uint16` current HP (`0..999`)
+  * `+6..7`: `uint16` max HP (`max_hp_stat + max_hp_boost`, `0..999`)
+  * `+8..9`: `uint16` belly integer part (`0..200`)
+  * `+10..11`: `uint16` max belly integer part (`0..200`)
+* **Explored minimap bitfield (`64..287`, 224 bytes):**
+  * Row-major `56 × 32` (`1,792` bits, `bitIndex = y * 56 + x`), `1` = open tile (`terrain_type != 0`) that is revealed or visited (`f_revealed || f_visited`).
+
+### Verified EU `C2SP` offsets under `base = 0x021BA674` (`pmdsky-debug` `f26d4835`)
+
+* `base + 0x748` / `0x749`: `dungeon_id`, `floor`
+* `base + 0x7F4` (`monsters[20]`, stride `0x240`): `id` (`+0x2`), `is_not_team_member` (`+0x6`), `is_team_leader` (`+0x7`), `level` (`+0xA`), `hp` (`+0x10`), `max_hp_stat` (`+0x12`), `max_hp_boost` (`+0x16`), `belly` (`+0x146`), `max_belly` (`+0x14A`)
+* `base + 0x12DCC` (`entity_table.entities[0..19]`, stride `0xB8`): `type` (`+0x0`), `pos.x` (`+0x4`), `pos.y` (`+0x6`)
+* `base + 0x40E0` (`gen_info.tiles[32][56]`, stride `0x14`): `terrain_flags` (`+0x0`), `visibility_flags` (`+0x2`)
+* `base + 0xCCE4` (`gen_info.stairs_pos`): `x` (`+0x0`, `s16`), `y` (`+0x2`, `s16`)
