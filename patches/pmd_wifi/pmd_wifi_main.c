@@ -9,8 +9,10 @@ extern uint8_t __bss_end[];
 void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn);
 void pmd_wifi_ctrl(uint32_t cmd, unsigned char *status14);
 
+/* Must be volatile (non-const) because conf_sd.cpp patches phone_ip/port/flags
+ * in the binary header before cardenginei_arm7 loads it into 0x0DF60000! */
 __attribute__((section(".pmd_wifi_head"), used))
-const PmdWifiHeader g_pmd_wifi_hdr = {
+volatile PmdWifiHeader g_pmd_wifi_hdr = {
     .magic      = PMD_WIFI_MAGIC,
     .version    = PMD_WIFI_VERSION,
     .bss_start  = (uint32_t)(uintptr_t)__bss_start,
@@ -21,6 +23,13 @@ const PmdWifiHeader g_pmd_wifi_hdr = {
     .fn_tick    = pmd_wifi_tick,
     .fn_ctrl    = pmd_wifi_ctrl,
 };
+
+static void read_phone_ip(uint8_t out[4]) {
+    out[0] = g_pmd_wifi_hdr.phone_ip[0];
+    out[1] = g_pmd_wifi_hdr.phone_ip[1];
+    out[2] = g_pmd_wifi_hdr.phone_ip[2];
+    out[3] = g_pmd_wifi_hdr.phone_ip[3];
+}
 
 /* =========================================================================
  * Endian helpers (safe on ARM7TDMI with no unaligned loads/stores)
@@ -1056,12 +1065,14 @@ static void handle_dhcp_rx(const uint8_t *d, uint16_t len) {
         if (gw[0] || gw[1] || gw[2] || gw[3]) pw_memcpy(s_my_gw, gw, 4);
 
         /* Determine ARP target: iPhone directly if same subnet, else gateway */
+        uint8_t pip[4];
+        read_phone_ip(pip);
         bool same_sub = true;
         for (int i = 0; i < 4; ++i) {
-            if (((g_pmd_wifi_hdr.phone_ip[i] ^ s_my_ip[i]) & s_my_mask[i]) != 0u)
+            if (((pip[i] ^ s_my_ip[i]) & s_my_mask[i]) != 0u)
                 same_sub = false;
         }
-        pw_memcpy(s_arp_target_ip, same_sub ? g_pmd_wifi_hdr.phone_ip : s_my_gw, 4);
+        pw_memcpy(s_arp_target_ip, same_sub ? pip : s_my_gw, 4);
         s_have_dst_mac = false;
         s_st = ST_ARP_WAIT;
         s_state_ticks = 0;
@@ -1609,12 +1620,14 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
                 pw_memcpy(s_my_ip, sl->ip, 4);
                 pw_memcpy(s_my_mask, sl->mask, 4);
                 pw_memcpy(s_my_gw, sl->gw, 4);
+                uint8_t pip[4];
+                read_phone_ip(pip);
                 bool same_sub = true;
                 for (int i = 0; i < 4; ++i) {
-                    if (((g_pmd_wifi_hdr.phone_ip[i] ^ s_my_ip[i]) & s_my_mask[i]) != 0u)
+                    if (((pip[i] ^ s_my_ip[i]) & s_my_mask[i]) != 0u)
                         same_sub = false;
                 }
-                pw_memcpy(s_arp_target_ip, same_sub ? g_pmd_wifi_hdr.phone_ip : s_my_gw, 4);
+                pw_memcpy(s_arp_target_ip, same_sub ? pip : s_my_gw, 4);
                 s_have_dst_mac = false;
                 s_st = ST_ARP_WAIT;
                 s_state_ticks = 0;
@@ -1673,8 +1686,10 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
             /* Automatic 1.0 Hz live PMD2 streaming while inside any dungeon! */
             if (pkt_fn && (s_last_tx_frame == 0u || (frame - s_last_tx_frame) >= 60u)) {
                 if (s_credit_avail >= 1u && pkt_fn(s_pkt288)) {
+                    uint8_t pip[4];
+                    read_phone_ip(pip);
                     uint16_t port = g_pmd_wifi_hdr.phone_port ? g_pmd_wifi_hdr.phone_port : PMD_WIFI_PORT;
-                    if (send_udp(s_dst_mac, s_my_ip, g_pmd_wifi_hdr.phone_ip,
+                    if (send_udp(s_dst_mac, s_my_ip, pip,
                                  PMD_WIFI_PORT, port, s_pkt288, 288u)) {
                         s_tx_count++;
                         s_last_tx_frame = frame;
