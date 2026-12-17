@@ -146,11 +146,12 @@ static uint32_t  s_tx_count;
 static uint32_t  s_last_tx_frame;
 static uint32_t  s_dhcp_xid;
 
-/* Per-floor monotonic message log FIFO (prevents stale ring-buffer bleed on stairs) */
+/* Per-slot FNV-1a hashed message log FIFO (immune to ring cursor resets & off-by-one) */
 static uint8_t   s_log_dungeon = 0xFFu;
 static uint8_t   s_log_floor   = 0xFFu;
+static bool      s_log_seeded  = false;
 static int16_t   s_log_last_idx = -1;
-static uint8_t   s_log_last_sig[16];
+static uint32_t  s_slot_hash[10];
 static uint16_t  s_log_seq = 0u;
 static uint8_t   s_log_fifo_cnt = 0u;
 static uint8_t   s_log_fifo[4][96];
@@ -262,37 +263,32 @@ static bool is_rare_item_id(uint16_t id) {
     return false;
 }
 
-static bool sig_differs(const uint8_t a[16], const volatile uint8_t *src) {
-    for (uint32_t i = 0; i < 16u; ++i) {
+static uint32_t hash_log_slot(const volatile uint8_t *src) {
+    if (src[0] == 0u) return 0u;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < 95u; ++i) {
         uint8_t b = src[i];
-        if (a[i] != b) return true;
         if (b == 0u) break;
+        h ^= (uint32_t)b;
+        h *= 16777619u;
     }
-    return false;
-}
-
-static void capture_sig(uint8_t dst[16], const volatile uint8_t *src) {
-    uint32_t i = 0u;
-    for (; i < 16u; ++i) {
-        uint8_t b = src[i];
-        dst[i] = b;
-        if (b == 0u) { i++; break; }
-    }
-    for (; i < 16u; ++i) dst[i] = 0u;
+    return (h == 0u) ? 1u : h;
 }
 
 static bool peek_log_changed(void) {
-    if (s_log_dungeon == 0xFFu) return false;
+    if (!s_log_seeded) return false;
     const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
     const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
     if (*working != 0x021BA674u || *master != 0x021BA674u) return false;
     uint32_t ab = *(const volatile uint32_t *)0x023543E8u; /* MESSAGE_LOG_INFO + 0x4 */
     if (ab < 0x02000000u || ab > 0x023FE000u || (ab & 3u) != 0u) return false;
-    int16_t cur = *(const volatile int16_t *)(ab + 0xC8Cu);
-    if (cur < 0 || cur >= 10) return false;
-    if (cur != s_log_last_idx) return true;
-    const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)cur * 320u);
-    return (src[0] != 0u) && sig_differs(s_log_last_sig, src);
+    for (uint32_t slot = 0; slot < 10u; ++slot) {
+        const volatile uint8_t *src = (const volatile uint8_t *)(ab + slot * 320u);
+        if (src[0] != 0u && hash_log_slot(src) != s_slot_hash[slot]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void push_log_slot(uint32_t ab, int slot) {
@@ -322,54 +318,50 @@ static void push_log_slot(uint32_t ab, int slot) {
 
 static void sync_message_log(uint8_t dungeon, uint8_t floor) {
     uint32_t ab = *(const volatile uint32_t *)0x023543E8u;
-    int16_t cur = -1;
-    if (ab >= 0x02000000u && ab <= 0x023FE000u && (ab & 3u) == 0u) {
-        int16_t raw = *(const volatile int16_t *)(ab + 0xC8Cu);
-        if (raw >= 0 && raw < 10) cur = raw;
-    }
+    if (ab < 0x02000000u || ab > 0x023FE000u || (ab & 3u) != 0u) return;
 
-    if (dungeon != s_log_dungeon || floor != s_log_floor) {
-        /* Floor changed: clear FIFO and snapshot current ring cursor so stale
-           messages from the previous floor never bleed onto the new floor. */
+    int16_t cur = *(const volatile int16_t *)(ab + 0xC8Cu);
+    if (cur < 0 || cur >= 10) cur = -1;
+
+    if (!s_log_seeded) {
+        /* First tick entering a dungeon: snapshot all 10 slots so old text
+           from previous runs never replays. */
+        for (uint32_t slot = 0; slot < 10u; ++slot) {
+            s_slot_hash[slot] = hash_log_slot((const volatile uint8_t *)(ab + slot * 320u));
+        }
         s_log_dungeon = dungeon;
         s_log_floor = floor;
         s_log_fifo_cnt = 0u;
         s_log_last_idx = cur;
-        if (cur >= 0) {
-            capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
-        } else {
-            pw_memset(s_log_last_sig, 0, sizeof(s_log_last_sig));
-        }
+        s_log_seeded = true;
         return;
     }
 
-    if (cur < 0) return;
-
-    if (s_log_last_idx < 0) {
-        s_log_last_idx = cur;
-        capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
-        return;
+    if (dungeon != s_log_dungeon || floor != s_log_floor) {
+        /* Floor transition: clear outgoing FIFO but KEEP s_slot_hash[0..9]!
+           Unchanged slots from the previous floor stay ignored, cleared slots
+           reset their hash to 0, and any genuinely new message on the new floor
+           is captured immediately without missing a beat. */
+        s_log_dungeon = dungeon;
+        s_log_floor = floor;
+        s_log_fifo_cnt = 0u;
     }
 
-    if (cur != s_log_last_idx) {
-        int delta = (cur - s_log_last_idx + 10) % 10;
-        int start = (s_log_last_idx + 1) % 10;
-        if (delta > 4) {
-            start = (cur + 7) % 10;
-            delta = 4;
-        }
-        for (int k = 0; k < delta; ++k) {
-            push_log_slot(ab, (start + k) % 10);
-        }
-        s_log_last_idx = cur;
-        capture_sig(s_log_last_sig, (const volatile uint8_t *)(ab + (uint32_t)cur * 320u));
-    } else {
-        const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)cur * 320u);
-        if (src[0] != 0u && sig_differs(s_log_last_sig, src)) {
-            push_log_slot(ab, cur);
-            capture_sig(s_log_last_sig, src);
+    /* Walk all 10 slots starting from previous ring cursor to preserve exact
+       chronological order whether LogMessage writes before or after incrementing cur. */
+    int start = (s_log_last_idx >= 0 && s_log_last_idx < 10) ? (int)s_log_last_idx : 0;
+    for (int k = 0; k < 10; ++k) {
+        int slot = (start + k) % 10;
+        const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)slot * 320u);
+        uint32_t h = hash_log_slot(src);
+        if (h == 0u) {
+            s_slot_hash[slot] = 0u;
+        } else if (h != s_slot_hash[slot]) {
+            s_slot_hash[slot] = h;
+            push_log_slot(ab, slot);
         }
     }
+    if (cur >= 0) s_log_last_idx = cur;
 }
 
 static void emit_pmd4_blip(uint8_t *blip_cnt, uint8_t kind, uint8_t x, uint8_t y,
@@ -2046,8 +2038,11 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
                 } else {
                     /* Outside dungeon or waiting for credit: check again in 20 frames */
                     if (*(const volatile uint32_t *)0x02354138u != 0x021BA674u) {
+                        s_log_seeded = false;
                         s_log_dungeon = 0xFFu;
                         s_log_floor = 0xFFu;
+                        s_log_fifo_cnt = 0u;
+                        s_log_last_idx = -1;
                     }
                     s_last_tx_frame = frame - 10u;
                 }
