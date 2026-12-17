@@ -39,8 +39,11 @@ def check(variant):
     handler = address("myIrqHandlerVBlank", r"[0-9a-f]+ [tT]")
     end = address("__bss_end")
     stack = address("__sp_usr")
+    gap = stack - end
+    if gap < 0x100:
+        print(f"::warning::{variant}: small BSS-to-SP gap ({gap:#x} / {gap} bytes)")
     print(f"::notice::{variant}: base={base:#010x} VBlank={handler:#010x} counter={counter:#010x} "
-          f"bss_end={end:#010x} sp_usr={stack:#010x} top={top:#010x} gap={stack-end}")
+          f"bss_end={end:#010x} sp_usr={stack:#010x} top={top:#010x} gap={gap}")
     require(address("__text_start") == base and address("__vram_top") == top, "Wrong region")
     require(base <= handler < address("__text_end") <= address("__data_start")
             <= counter < counter + 4 <= address("__data_end") <= address("__bss_start")

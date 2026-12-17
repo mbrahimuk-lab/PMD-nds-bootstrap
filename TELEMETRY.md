@@ -34,3 +34,9 @@ are ASCII PMD1, bytes 4–7 are the little-endian unsigned VBlank count,
 byte 8 is the dungeon ID and byte 9 the floor. The iPhone accepts advancing
 counts from one peer and forgets it after five seconds of inactivity.
 Packets are unauthenticated. Use a trusted local network for testing.
+
+## Current build status
+
+* `nds-bootstrap-release.nds` (retail menu patch): samples `V`, `D`, and `F` on menu entry only; no Wi-Fi transmission.
+* `wifi-test.nds` (standalone homebrew): tests DS WFC association and UDP `49520` `PMD1` packets with simulated floor values.
+* Direct 3DS-to-iPhone live sync without a PC remains deferred pending baseline hardware verification and ARM7/ARM9 IPC/memory/scheduling design.

@@ -69,7 +69,7 @@ def exercise(folder, variant):
         if packet != (expected + b"!" * 11 if valid else b"!" * 21):
             raise RuntimeError(f"Unexpected packet for {suffix}")
     print(f"::notice::{variant} passed 9 synthetic EU dungeon, label and PMD1 cases")
-    print(f"::notice::{variant} passed 600 simulated VBlank entries and labels at 1, 60 and 600")
+    print(f"::notice::{variant} passed 600 simulated VBlank entries and labels at 1, 60 and 600 (synthetic Unicorn check only; no DS hardware/Wi-Fi)")
 
 
 for name in ("arm7", "arm7_alt"):
