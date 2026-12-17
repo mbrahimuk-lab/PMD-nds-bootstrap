@@ -74,7 +74,18 @@ Backward-compatible alongside 10-byte `PMD1` on UDP `49520` (little-endian, unau
 ### Verified EU `C2SP` offsets under `base = 0x021BA674` (`pmdsky-debug` `f26d4835`)
 
 * `base + 0x748` / `0x749`: `dungeon_id`, `floor`
+* `base + 0x784`: `wind_turns` (`s16`)
 * `base + 0x7F4` (`monsters[20]`, stride `0x240`): `id` (`+0x2`), `is_not_team_member` (`+0x6`), `is_team_leader` (`+0x7`), `level` (`+0xA`), `hp` (`+0x10`), `max_hp_stat` (`+0x12`), `max_hp_boost` (`+0x16`), `belly` (`+0x146`), `max_belly` (`+0x14A`)
-* `base + 0x12DCC` (`entity_table.entities[0..19]`, stride `0xB8`): `type` (`+0x0`), `pos.x` (`+0x4`), `pos.y` (`+0x6`)
 * `base + 0x40E0` (`gen_info.tiles[32][56]`, stride `0x14`): `terrain_flags` (`+0x0`), `visibility_flags` (`+0x2`)
 * `base + 0xCCE4` (`gen_info.stairs_pos`): `x` (`+0x0`, `s16`), `y` (`+0x2`, `s16`)
+* `base + 0xCD38`: `weather` (`u8`, `0..7`)
+* `base + 0x12DCC` (`entity_table.entities[0..147]`, stride `0xB8`): `type` (`+0x0`: `1`=monster, `2`=trap, `3`=item), `pos.x` (`+0x4`), `pos.y` (`+0x6`), `is_visible` (`+0x20`)
+* `0x023543E8` (`MESSAGE_LOG_INFO + 0x4`): pointer to `struct alert_box_info` (`alert_box_messages[10][320]` at `+0x0`, `message_starts_group[10]` at `+0xC80`, `alert_box_current_idx` at `+0xC8C`)
+
+## `PMD3` extended live telemetry payload (UDP 49520, 752 bytes)
+
+Superset of 288-byte `PMD2` (`bytes[0..287]` identical except magic `PMD3`), sent at 2 Hz + immediate push on new dungeon log message:
+
+* `288..303` (16 B HUD header): `weather` (u8), `blipCount` (u8, `0..32`), `allyCount` (u8), `enemyCount` (u8), `itemCount` (u8), `trapCount` (u8), `logCount` (u8, `0..4`), `logGroupMask` (u8), `logRingIdx` (u16 LE), `windTurns` (u16 LE), `reserved` (4 B).
+* `304..367` (64 B): up to 32 live minimap blips (`2 B` each: byte 0 = `(kind << 6) | x` where `0=ally, 1=enemy, 2=item, 3=trap`, byte 1 = `y`).
+* `368..751` (384 B): 4 newest dungeon log entries (`4 × 96 B` NUL-terminated CP1252 strings with PMD `[CS:X]`/`[CR]` color tags preserved).

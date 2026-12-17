@@ -144,6 +144,7 @@ static uint32_t  s_state_ticks;
 static uint32_t  s_wait_ticks;
 static uint32_t  s_tx_count;
 static uint32_t  s_last_tx_frame;
+static int16_t   s_last_log_idx;
 static uint32_t  s_dhcp_xid;
 static uint16_t  s_ip_id;
 
@@ -201,6 +202,151 @@ static uint8_t   s_rx_buf[2048]  __attribute__((aligned(4)));
 static uint8_t   s_tx_buf[1024]  __attribute__((aligned(4)));
 static uint8_t   s_eapol_tx[384] __attribute__((aligned(4)));
 static uint8_t   s_pkt288[288]   __attribute__((aligned(4)));
+static uint8_t   s_pkt3[752]     __attribute__((aligned(4)));
+
+/* =========================================================================
+ * PMD3 Enricher (752 bytes): extends verified 288-byte PMD2 with live
+ * weather, wind turns, up to 32 map blips (allies/enemies/items/traps),
+ * and the 4 newest in-game dungeon message log lines (EU C2SP verified).
+ * ========================================================================= */
+static int16_t peek_log_idx(void) {
+    const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
+    const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
+    if (*working != 0x021BA674u || *master != 0x021BA674u) return -1;
+    uint32_t ab = *(const volatile uint32_t *)0x023543E8u; /* MESSAGE_LOG_INFO + 0x4 */
+    if (ab < 0x02000000u || ab > 0x023FE000u || (ab & 3u) != 0u) return -1;
+    int16_t idx = *(const volatile int16_t *)(ab + 0xC8Cu);
+    if (idx < 0 || idx >= 10) return -1;
+    return idx;
+}
+
+static uint16_t build_pmd3_from_v2(void) {
+    const volatile uint32_t *working = (const volatile uint32_t *)0x02354138u;
+    const volatile uint32_t *master  = (const volatile uint32_t *)0x0235413Cu;
+    const uint32_t base = 0x021BA674u;
+    if (*working != base || *master != base) return 288u;
+
+    pw_memset(s_pkt3, 0, sizeof(s_pkt3));
+    pw_memcpy(s_pkt3, s_pkt288, 288u);
+    s_pkt3[3] = '3'; /* 'PMD3' */
+
+    uint8_t weather = *(const volatile uint8_t *)(base + 0xCD38u);
+    if (weather > 8u) weather = 0u;
+    int16_t wind = *(const volatile int16_t *)(base + 0x784u);
+    if (wind < 0) wind = 0;
+
+    uint8_t blip_cnt = 0u;
+    uint8_t ally_cnt = 0u, enemy_cnt = 0u, item_cnt = 0u, trap_cnt = 0u;
+
+    /* 1. Active monsters (entities[0..19] match monsters[0..19]) */
+    for (uint32_t m = 0; m < 20u && blip_cnt < 32u; ++m) {
+        uint32_t eaddr = base + 0x12DCCu + m * 0xB8u;
+        uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
+        if (etype != 1u) continue;
+        int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
+        int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
+        if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
+
+        uint32_t maddr = base + 0x7F4u + m * 0x240u;
+        uint8_t not_team  = *(const volatile uint8_t *)(maddr + 0x006u);
+        uint8_t is_leader = *(const volatile uint8_t *)(maddr + 0x007u);
+        if (not_team == 0u) {
+            if (is_leader) continue; /* Leader already sent in header [12..13] */
+            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((0u << 6) | (uint8_t)ex);
+            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
+            blip_cnt++; ally_cnt++;
+        } else {
+            uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
+            uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
+            if ((vis & 3u) != 0u) {
+                s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((1u << 6) | (uint8_t)ex);
+                s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
+                blip_cnt++; enemy_cnt++;
+            }
+        }
+    }
+
+    /* 2. Ground items (entities[20..83], type == 3) */
+    for (uint32_t i = 20u; i < 84u && blip_cnt < 32u; ++i) {
+        uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
+        uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
+        if (etype != 3u) continue;
+        int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
+        int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
+        if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
+        uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
+        uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
+        if ((vis & 3u) != 0u) {
+            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((2u << 6) | (uint8_t)ex);
+            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
+            blip_cnt++; item_cnt++;
+        }
+    }
+
+    /* 3. Revealed traps (entities[84..147], type == 2, is_visible != 0) */
+    for (uint32_t i = 84u; i < 148u && blip_cnt < 32u; ++i) {
+        uint32_t eaddr = base + 0x12DCCu + i * 0xB8u;
+        uint32_t etype = *(const volatile uint32_t *)(eaddr + 0x000u);
+        if (etype != 2u) continue;
+        uint8_t tvis = *(const volatile uint8_t *)(eaddr + 0x020u);
+        if (tvis == 0u) continue;
+        int16_t ex = *(const volatile int16_t *)(eaddr + 0x004u);
+        int16_t ey = *(const volatile int16_t *)(eaddr + 0x006u);
+        if (ex < 0 || ex >= 56 || ey < 0 || ey >= 32) continue;
+        uint32_t taddr = base + 0x40E0u + ((uint32_t)ey * 56u + (uint32_t)ex) * 20u;
+        uint16_t vis = *(const volatile uint16_t *)(taddr + 0x002u);
+        if ((vis & 3u) != 0u) {
+            s_pkt3[304u + blip_cnt * 2u + 0u] = (uint8_t)((3u << 6) | (uint8_t)ex);
+            s_pkt3[304u + blip_cnt * 2u + 1u] = (uint8_t)ey;
+            blip_cnt++; trap_cnt++;
+        }
+    }
+
+    /* 4. Live in-game message log from MESSAGE_LOG_INFO->alert_box_info */
+    uint8_t log_count = 0u;
+    uint8_t log_group_mask = 0u;
+    uint16_t log_idx_out = 0xFFFFu;
+    uint32_t ab = *(const volatile uint32_t *)0x023543E8u;
+    if (ab >= 0x02000000u && ab <= 0x023FE000u && (ab & 3u) == 0u) {
+        int16_t cur = *(const volatile int16_t *)(ab + 0xC8Cu);
+        if (cur >= 0 && cur < 10) {
+            log_idx_out = (uint16_t)cur;
+            /* Copy 4 most recent messages oldest -> newest */
+            for (int k = 0; k < 4; ++k) {
+                int slot = (cur + 7 + k) % 10;
+                const volatile uint8_t *src = (const volatile uint8_t *)(ab + (uint32_t)slot * 320u);
+                if (src[0] == 0u) continue;
+                uint8_t *dst = s_pkt3 + 368u + (uint32_t)log_count * 96u;
+                uint32_t n = 0u;
+                while (n < 95u) {
+                    uint8_t ch = src[n];
+                    if (ch == 0u) break;
+                    dst[n++] = ch;
+                }
+                dst[n] = 0u;
+                if (*(const volatile uint8_t *)(ab + 0xC80u + (uint32_t)slot) != 0u) {
+                    log_group_mask |= (uint8_t)(1u << log_count);
+                }
+                log_count++;
+            }
+        }
+    }
+
+    if (*working != base || *master != base) return 288u;
+
+    /* Extra PMD3 HUD header at [288..303] */
+    s_pkt3[288] = weather;
+    s_pkt3[289] = blip_cnt;
+    s_pkt3[290] = ally_cnt;
+    s_pkt3[291] = enemy_cnt;
+    s_pkt3[292] = item_cnt;
+    s_pkt3[293] = trap_cnt;
+    s_pkt3[294] = log_count;
+    s_pkt3[295] = log_group_mask;
+    wr_le16(s_pkt3 + 296, log_idx_out);
+    wr_le16(s_pkt3 + 298, (uint16_t)wind);
+    return 752u;
+}
 
 /* =========================================================================
  * NVRAM WFC Slot Loader (Slots 4-6 WPA2 first, then Slots 1-3 Open/WEP)
@@ -1683,20 +1829,33 @@ void pmd_wifi_tick(uint32_t frame, pmd_pkt_v2_fn pkt_fn) {
             }
             if (s_st != ST_LIVE) return;
 
-            /* Automatic 1.0 Hz live PMD2 streaming while inside any dungeon! */
-            if (pkt_fn && (s_last_tx_frame == 0u || (frame - s_last_tx_frame) >= 60u)) {
+            /* Automatic 2.0 Hz live PMD3 streaming + instant push on new dungeon log message! */
+            bool log_changed = false;
+            if ((frame & 7u) == 0u) {
+                int16_t li = peek_log_idx();
+                if (li >= 0 && li != s_last_log_idx) {
+                    log_changed = true;
+                }
+            }
+            uint32_t since_tx = (s_last_tx_frame == 0u) ? 60u : (frame - s_last_tx_frame);
+            bool due = (s_last_tx_frame == 0u) || (since_tx >= 30u) || (log_changed && since_tx >= 12u);
+            if (pkt_fn && due) {
                 if (s_credit_avail >= 1u && pkt_fn(s_pkt288)) {
                     uint8_t pip[4];
                     read_phone_ip(pip);
                     uint16_t port = g_pmd_wifi_hdr.phone_port ? g_pmd_wifi_hdr.phone_port : PMD_WIFI_PORT;
+                    uint16_t sz = build_pmd3_from_v2();
+                    const uint8_t *payload = (sz == 752u) ? s_pkt3 : s_pkt288;
                     if (send_udp(s_dst_mac, s_my_ip, pip,
-                                 PMD_WIFI_PORT, port, s_pkt288, 288u)) {
+                                 PMD_WIFI_PORT, port, payload, sz)) {
                         s_tx_count++;
                         s_last_tx_frame = frame;
+                        int16_t li = peek_log_idx();
+                        if (li >= 0) s_last_log_idx = li;
                     }
                 } else {
-                    /* Outside dungeon or waiting for credit: check again in 30 frames */
-                    s_last_tx_frame = frame - 30u;
+                    /* Outside dungeon or waiting for credit: check again in 20 frames */
+                    s_last_tx_frame = frame - 10u;
                 }
             }
             return;
